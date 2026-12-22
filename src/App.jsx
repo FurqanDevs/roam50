@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   Map,
   Trees,
@@ -19,26 +19,245 @@ import {
   Search,
   CheckCircle2,
   Bookmark,
+  Trophy,
 } from 'lucide-react';
 import { US_STATES, REMAINING_11_CODES } from './data/statesData';
 import { NATIONAL_PARKS } from './data/parksData';
+import {
+  SEED_COMMUNITY_PROFILES,
+  VALID_STATE_CODES,
+  VALID_PARK_IDS,
+  normalizeHandle,
+  normalizeAirport,
+  sanitizeExplorerProfile,
+} from './data/communityData';
+import LeaderboardView from './components/LeaderboardView';
 
-const STORAGE_KEY = 'roam50_user_data_v1';
+const LEGACY_STORAGE_KEY = 'roam50_user_data_v1';
+const LEGACY_MIGRATED_KEY = 'roam50_legacy_migrated_v1';
+const DIRECTORY_KEY = 'roam50_accounts_directory_v1';
+const AUTH_USER_KEY = 'roam50_auth_user';
+
+const EMPTY_ARRAY = [];
 
 const DEFAULT_DATA = {
   states: {}, // { [code]: { status: 'visited' | 'next' | 'remaining', notes: '' } }
   parks: {}, // { [id]: { visited: boolean, date: '', notes: '' } }
   savedBriefs: [],
+  profile: {
+    name: '',
+    handle: '',
+    homeAirport: 'TPA',
+    isPublic: true,
+  },
+  followingIds: [],
+  importedFriends: [],
 };
 
 const POINTS_OPTIONS = ['Chase UR', 'Capital One', 'Amex MR', 'Delta SkyMiles', 'Marriott Bonvoy'];
+
+const DESKTOP_TABS = [
+  { id: 'states', label: '50 States', icon: Map },
+  { id: 'parks', label: '63 Parks', icon: Trees },
+  { id: 'leaderboard', label: 'Explorers', icon: Trophy },
+  { id: 'optimizer', label: 'Trip Optimizer', icon: Sparkles },
+  { id: 'profile', label: 'Profile & DNS', icon: User },
+];
+
+const MOBILE_TABS = [
+  { id: 'states', label: 'States', icon: Map },
+  { id: 'parks', label: 'Parks', icon: Trees },
+  { id: 'leaderboard', label: 'Explorers', icon: Trophy },
+  { id: 'optimizer', label: 'Plan', icon: Sparkles },
+  { id: 'profile', label: 'Profile', icon: User },
+];
+
+const STATE_FILTERS = [
+  { id: 'all', label: 'All (50)' },
+  { id: 'remaining', label: 'Remaining' },
+  { id: 'nonstop', label: 'Remaining + TPA/PIE Nonstop' },
+  { id: 'next', label: 'Next Up' },
+  { id: 'visited', label: 'Visited' },
+];
+
+// Precompute static 8x12 cartogram grid once (avoids 96x50 linear scans per render)
+const CARTOGRAM_GRID = Array.from({ length: 8 * 12 }, (_, idx) => {
+  const r = Math.floor(idx / 12);
+  const c = idx % 12;
+  return US_STATES.find((s) => s.row === r && s.col === c) || null;
+});
+
+function defaultNameFromEmail(email) {
+  const local = (email || 'Explorer').split('@')[0];
+  return (
+    local
+      .split(/[._-]+/)
+      .filter(Boolean)
+      .map((p) => p[0].toUpperCase() + p.slice(1))
+      .join(' ') || 'Explorer'
+  );
+}
+
+function defaultHandleFromEmail(email) {
+  const local = (email || 'explorer').split('@')[0];
+  return normalizeHandle(local, 'explorer');
+}
+
+function normalizeEmail(email) {
+  return (email || '').trim().toLowerCase();
+}
+
+function accountStorageKey(email) {
+  return `roam50_acct_${normalizeEmail(email) || 'guest'}`;
+}
+
+function sanitizeAccountData(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+
+  const cleanStates = {};
+  if (raw.states && typeof raw.states === 'object' && !Array.isArray(raw.states)) {
+    for (const [code, val] of Object.entries(raw.states)) {
+      if (!VALID_STATE_CODES.has(code) || !val || typeof val !== 'object') continue;
+      const status = ['visited', 'next', 'remaining'].includes(val.status) ? val.status : 'remaining';
+      cleanStates[code] = {
+        status,
+        notes: typeof val.notes === 'string' ? val.notes.slice(0, 2000) : '',
+      };
+    }
+  }
+
+  const cleanParks = {};
+  if (raw.parks && typeof raw.parks === 'object' && !Array.isArray(raw.parks)) {
+    for (const [id, val] of Object.entries(raw.parks)) {
+      if (!VALID_PARK_IDS.has(id) || !val || typeof val !== 'object') continue;
+      cleanParks[id] = {
+        visited: Boolean(val.visited),
+        date: typeof val.date === 'string' ? val.date.slice(0, 40) : '',
+        notes: typeof val.notes === 'string' ? val.notes.slice(0, 2000) : '',
+      };
+    }
+  }
+
+  const rawProfile = raw.profile && typeof raw.profile === 'object' && !Array.isArray(raw.profile) ? raw.profile : {};
+  const cleanProfile = {
+    name: typeof rawProfile.name === 'string' ? rawProfile.name.slice(0, 40) : '',
+    handle: typeof rawProfile.handle === 'string' ? rawProfile.handle.slice(0, 24) : '',
+    homeAirport:
+      typeof rawProfile.homeAirport === 'string'
+        ? rawProfile.homeAirport.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5)
+        : 'TPA',
+    isPublic: rawProfile.isPublic !== false,
+  };
+
+  const cleanFollowing = Array.isArray(raw.followingIds)
+    ? [...new Set(raw.followingIds.filter((id) => typeof id === 'string' && id.trim()))]
+    : [];
+
+  const cleanFriends = [];
+  const seenFriendIds = new Set();
+  if (Array.isArray(raw.importedFriends)) {
+    for (let i = 0; i < raw.importedFriends.length; i++) {
+      const friend = sanitizeExplorerProfile({ ...raw.importedFriends[i], isImportedFriend: true });
+      if (friend && !seenFriendIds.has(friend.id)) {
+        seenFriendIds.add(friend.id);
+        cleanFriends.push(friend);
+      }
+    }
+  }
+
+  const cleanBriefs = Array.isArray(raw.savedBriefs)
+    ? raw.savedBriefs.filter((b) => b && typeof b === 'object' && !Array.isArray(b)).slice(0, 50)
+    : [];
+
+  return {
+    states: cleanStates,
+    parks: cleanParks,
+    savedBriefs: cleanBriefs,
+    profile: cleanProfile,
+    followingIds: cleanFollowing,
+    importedFriends: cleanFriends,
+  };
+}
+
+function loadAccountData(email) {
+  const normalized = normalizeEmail(email);
+  if (!normalized) return DEFAULT_DATA;
+
+  try {
+    const perAccount = localStorage.getItem(accountStorageKey(normalized));
+    if (perAccount) {
+      const sanitized = sanitizeAccountData(JSON.parse(perAccount));
+      if (sanitized) return sanitized;
+    }
+
+    // One-time legacy migration only for the very first account after upgrading
+    const alreadyMigrated = localStorage.getItem(LEGACY_MIGRATED_KEY);
+    if (!alreadyMigrated) {
+      const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
+      localStorage.setItem(LEGACY_MIGRATED_KEY, '1');
+      if (legacy) {
+        localStorage.removeItem(LEGACY_STORAGE_KEY);
+        const sanitized = sanitizeAccountData(JSON.parse(legacy));
+        if (sanitized) {
+          localStorage.setItem(accountStorageKey(normalized), JSON.stringify(sanitized));
+          return sanitized;
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  return DEFAULT_DATA;
+}
+
+function loadDirectoryAccounts() {
+  try {
+    const raw = localStorage.getItem(DIRECTORY_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const clean = {};
+    for (const [key, val] of Object.entries(parsed)) {
+      const sanitized = sanitizeExplorerProfile({ ...val, isLocalAccount: true });
+      if (sanitized) clean[key] = sanitized;
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function areDirectoryEntriesEqual(a, b) {
+  if (!a || !b) return false;
+  if (
+    a.id !== b.id ||
+    a.name !== b.name ||
+    a.handle !== b.handle ||
+    a.homeAirport !== b.homeAirport ||
+    a.isPublic !== b.isPublic ||
+    a.visitedStates.length !== b.visitedStates.length ||
+    a.visitedParks.length !== b.visitedParks.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.visitedStates.length; i++) {
+    if (a.visitedStates[i] !== b.visitedStates[i]) return false;
+  }
+  for (let i = 0; i < a.visitedParks.length; i++) {
+    if (a.visitedParks[i] !== b.visitedParks[i]) return false;
+  }
+  return true;
+}
 
 function ProgressRing({ value, total, color = '#C85A32', size = 34 }) {
   const pct = total > 0 ? Math.min(1, value / total) : 0;
   const r = (size - 6) / 2;
   const c = 2 * Math.PI * r;
   return (
-    <svg width={size} height={size} className="-rotate-90">
+    <svg width={size} height={size} className="-rotate-90" aria-hidden="true">
       <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="rgba(27,67,50,0.12)" strokeWidth="3.5" />
       <circle
         cx={size / 2}
@@ -58,8 +277,11 @@ function ProgressRing({ value, total, color = '#C85A32', size = 34 }) {
 export default function App() {
   const [user, setUser] = useState(() => {
     try {
-      const saved = localStorage.getItem('roam50_auth_user');
-      return saved ? JSON.parse(saved) : null;
+      const saved = localStorage.getItem(AUTH_USER_KEY);
+      if (!saved) return null;
+      const parsed = JSON.parse(saved);
+      if (!parsed?.email) return null;
+      return { ...parsed, email: normalizeEmail(parsed.email) };
     } catch {
       return null;
     }
@@ -68,14 +290,8 @@ export default function App() {
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [activeTab, setActiveTab] = useState('states');
-  const [data, setData] = useState(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      return raw ? { ...DEFAULT_DATA, ...JSON.parse(raw) } : DEFAULT_DATA;
-    } catch {
-      return DEFAULT_DATA;
-    }
-  });
+  const [data, setData] = useState(() => (user?.email ? loadAccountData(user.email) : DEFAULT_DATA));
+  const [directoryAccounts, setDirectoryAccounts] = useState(loadDirectoryAccounts);
 
   const [selectedState, setSelectedState] = useState(null);
   const [stateFilter, setStateFilter] = useState('all');
@@ -91,44 +307,154 @@ export default function App() {
   const [optPoints, setOptPoints] = useState(['Chase UR', 'Delta SkyMiles', 'Marriott Bonvoy']);
   const [generatedBrief, setGeneratedBrief] = useState(null);
 
+  const toastTimerRef = useRef(null);
+  const copyTimerRef = useRef(null);
+  const stateCloseRef = useRef(null);
+
+  const visitedStateCodes = useMemo(
+    () => US_STATES.filter((s) => data.states[s.code]?.status === 'visited').map((s) => s.code),
+    [data.states]
+  );
+
+  const nextStateCodes = useMemo(
+    () => US_STATES.filter((s) => data.states[s.code]?.status === 'next').map((s) => s.code),
+    [data.states]
+  );
+
+  const visitedParkIds = useMemo(
+    () => NATIONAL_PARKS.filter((p) => data.parks[p.id]?.visited).map((p) => p.id),
+    [data.parks]
+  );
+
+  const currentUserProfile = useMemo(() => {
+    const email = user?.email || 'demo@roam50.furqan.one';
+    const displayName = (data.profile?.name || '').trim() || defaultNameFromEmail(email);
+    const handle = (data.profile?.handle || '').trim()
+      ? normalizeHandle(data.profile.handle, displayName)
+      : defaultHandleFromEmail(email);
+    return {
+      id: `acct_${email}`,
+      name: displayName,
+      handle,
+      homeAirport: normalizeAirport(data.profile?.homeAirport, 'TPA'),
+      isPublic: data.profile?.isPublic !== false,
+      avatarColor: '#C85A32',
+      isCurrentUser: true,
+      isLocalAccount: true,
+      visitedStates: visitedStateCodes,
+      visitedParks: visitedParkIds,
+    };
+  }, [user?.email, data.profile, visitedStateCodes, visitedParkIds]);
+
+  // Persist current account data strictly under its own key
   useEffect(() => {
+    if (!user?.email) return;
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+      localStorage.setItem(accountStorageKey(user.email), JSON.stringify(data));
     } catch {
       // ignore storage errors
     }
-  }, [data]);
+  }, [data, user?.email]);
 
+  // Sync current account snapshot into in-memory directory only when changed (StrictMode-safe)
   useEffect(() => {
+    if (!user?.email) return;
+    const entry = {
+      id: currentUserProfile.id,
+      name: currentUserProfile.name,
+      handle: currentUserProfile.handle,
+      homeAirport: currentUserProfile.homeAirport,
+      isPublic: currentUserProfile.isPublic,
+      avatarColor: '#1B4332',
+      isLocalAccount: true,
+      visitedStates: currentUserProfile.visitedStates,
+      visitedParks: currentUserProfile.visitedParks,
+    };
+    setDirectoryAccounts((prev) => {
+      if (areDirectoryEntriesEqual(prev[entry.id], entry)) return prev;
+      return { ...prev, [entry.id]: entry };
+    });
+  }, [
+    user?.email,
+    currentUserProfile.id,
+    currentUserProfile.name,
+    currentUserProfile.handle,
+    currentUserProfile.homeAirport,
+    currentUserProfile.isPublic,
+    currentUserProfile.visitedStates,
+    currentUserProfile.visitedParks,
+  ]);
+
+  // Persist directory in its own effect (no side effects inside state updater)
+  useEffect(() => {
+    try {
+      localStorage.setItem(DIRECTORY_KEY, JSON.stringify(directoryAccounts));
+    } catch {
+      // ignore storage errors
+    }
+  }, [directoryAccounts]);
+
+  // Close State Detail Drawer on Escape & manage focus/scroll
+  useEffect(() => {
+    if (!selectedState) return undefined;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    stateCloseRef.current?.focus();
+
     const onKeyDown = (e) => {
       if (e.key === 'Escape') setSelectedState(null);
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [selectedState]);
+
+  // Cleanup timers on unmount
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
   }, []);
 
-  const showToast = (message, withUndo = false) => {
+  const showToast = useCallback((message, withUndo = false) => {
     setToast({ message, withUndo });
-    setTimeout(() => setToast(null), 5000);
-  };
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(null), 5000);
+  }, []);
 
   const handleLogin = (e) => {
     e.preventDefault();
-    if (!emailInput.trim()) return;
-    const u = { email: emailInput.trim(), mode: 'email' };
+    const email = normalizeEmail(emailInput);
+    if (!email) return;
+    const u = { email, mode: 'email' };
     setUser(u);
-    localStorage.setItem('roam50_auth_user', JSON.stringify(u));
+    localStorage.setItem(AUTH_USER_KEY, JSON.stringify(u));
+    setData(loadAccountData(email));
+    setEmailInput('');
+    setPasswordInput('');
   };
 
   const handleDemoLogin = () => {
-    const u = { email: 'demo@roam50.furqan.one', mode: 'demo' };
+    const email = 'demo@roam50.furqan.one';
+    const u = { email, mode: 'demo' };
     setUser(u);
-    localStorage.setItem('roam50_auth_user', JSON.stringify(u));
+    localStorage.setItem(AUTH_USER_KEY, JSON.stringify(u));
+    setData(loadAccountData(email));
   };
 
   const handleLogout = () => {
     setUser(null);
-    localStorage.removeItem('roam50_auth_user');
+    localStorage.removeItem(AUTH_USER_KEY);
+    setData(DEFAULT_DATA);
+    setSelectedState(null);
+    setUndoSnapshot(null);
+    setGeneratedBrief(null);
+    setEmailInput('');
+    setPasswordInput('');
+    setActiveTab('states');
   };
 
   const load39Preset = () => {
@@ -151,7 +477,7 @@ export default function App() {
     setToast(null);
   };
 
-  const updateStateStatus = (code, status) => {
+  const updateStateStatus = useCallback((code, status) => {
     setData((prev) => ({
       ...prev,
       states: {
@@ -159,7 +485,7 @@ export default function App() {
         [code]: { ...(prev.states[code] || {}), status },
       },
     }));
-  };
+  }, []);
 
   const updateStateNotes = (code, notes) => {
     setData((prev) => ({
@@ -171,7 +497,7 @@ export default function App() {
     }));
   };
 
-  const togglePark = (id) => {
+  const togglePark = useCallback((id) => {
     setData((prev) => {
       const current = prev.parks[id]?.visited || false;
       return {
@@ -182,22 +508,111 @@ export default function App() {
         },
       };
     });
-  };
+  }, []);
 
-  const visitedStatesCount = useMemo(
-    () => US_STATES.filter((s) => data.states[s.code]?.status === 'visited').length,
-    [data.states]
+  const toggleParkFromComparison = useCallback(
+    (id, name) => {
+      const wasVisited = Boolean(data.parks[id]?.visited);
+      togglePark(id);
+      showToast(wasVisited ? `Removed ${name} stamp.` : `Stamped ${name} National Park!`);
+    },
+    [data.parks, togglePark, showToast]
   );
 
-  const visitedParksCount = useMemo(
-    () => NATIONAL_PARKS.filter((p) => data.parks[p.id]?.visited).length,
-    [data.parks]
+  const visitedStatesCount = visitedStateCodes.length;
+  const visitedParksCount = visitedParkIds.length;
+
+  const leaderboardExplorers = useMemo(() => {
+    const othersFromDirectory = Object.values(directoryAccounts).filter(
+      (acct) => acct && acct.id !== currentUserProfile.id && acct.isPublic !== false
+    );
+    const imported = Array.isArray(data.importedFriends) ? data.importedFriends : EMPTY_ARRAY;
+    return [
+      ...(currentUserProfile.isPublic ? [currentUserProfile] : []),
+      ...othersFromDirectory,
+      ...imported,
+      ...SEED_COMMUNITY_PROFILES,
+    ];
+  }, [directoryAccounts, currentUserProfile, data.importedFriends]);
+
+  const toggleFollow = useCallback((id) => {
+    setData((prev) => {
+      const current = prev.followingIds || EMPTY_ARRAY;
+      const exists = current.includes(id);
+      return {
+        ...prev,
+        followingIds: exists ? current.filter((x) => x !== id) : [...current, id],
+      };
+    });
+  }, []);
+
+  const importFriendProfile = useCallback((friend) => {
+    setData((prev) => {
+      const existing = prev.importedFriends || EMPTY_ARRAY;
+      const withoutDup = existing.filter((f) => f.id !== friend.id);
+      return {
+        ...prev,
+        importedFriends: [friend, ...withoutDup],
+        followingIds: [...new Set([...(prev.followingIds || EMPTY_ARRAY), friend.id])],
+      };
+    });
+  }, []);
+
+  const removeImportedFriend = useCallback(
+    (id, name) => {
+      setData((prev) => ({
+        ...prev,
+        importedFriends: (prev.importedFriends || EMPTY_ARRAY).filter((f) => f.id !== id),
+        followingIds: (prev.followingIds || EMPTY_ARRAY).filter((x) => x !== id),
+      }));
+      showToast(`Removed ${name} from your Field Board.`);
+    },
+    [showToast]
+  );
+
+  const toggleLeaderboardVisibility = useCallback(() => {
+    const nextPublic = data.profile?.isPublic === false;
+    setData((prev) => ({
+      ...prev,
+      profile: { ...(prev.profile || {}), isPublic: nextPublic },
+    }));
+    showToast(
+      nextPublic
+        ? 'Your profile is now shown on this device’s Field Board.'
+        : 'Private Mode enabled — your profile is hidden from the board.'
+    );
+  }, [data.profile?.isPublic, showToast]);
+
+  const updateProfileField = (field, value) => {
+    setData((prev) => ({
+      ...prev,
+      profile: { ...(prev.profile || {}), [field]: value },
+    }));
+  };
+
+  const toggleStateNextFromComparison = useCallback(
+    (code, name) => {
+      const isAlreadyNext = data.states[code]?.status === 'next';
+      updateStateStatus(code, isAlreadyNext ? 'remaining' : 'next');
+      showToast(
+        isAlreadyNext
+          ? `Removed ${name} from Next Up.`
+          : `Queued ${name} as Next Up in your 50-State Atlas.`
+      );
+    },
+    [data.states, updateStateStatus, showToast]
   );
 
   const remainingStates = useMemo(
     () => US_STATES.filter((s) => data.states[s.code]?.status !== 'visited'),
     [data.states]
   );
+
+  const optimizerStateOptions = remainingStates.length ? remainingStates : US_STATES;
+  const effectiveOptTarget = useMemo(() => {
+    if (optimizerStateOptions.some((s) => s.code === optTarget)) return optTarget;
+    return optimizerStateOptions[0]?.code || US_STATES[0].code;
+  }, [optimizerStateOptions, optTarget]);
 
   const filteredStates = useMemo(() => {
     return US_STATES.filter((s) => {
@@ -226,7 +641,7 @@ export default function App() {
   }, [data.parks, parkFilter, parkSearch]);
 
   const generateTripBrief = () => {
-    const st = US_STATES.find((s) => s.code === optTarget) || US_STATES[0];
+    const st = US_STATES.find((s) => s.code === effectiveOptTarget) || US_STATES[0];
     const brief = {
       id: Date.now(),
       stateCode: st.code,
@@ -248,7 +663,7 @@ export default function App() {
     if (!generatedBrief) return;
     setData((prev) => ({
       ...prev,
-      savedBriefs: [generatedBrief, ...(prev.savedBriefs || [])],
+      savedBriefs: [generatedBrief, ...(prev.savedBriefs || EMPTY_ARRAY)],
     }));
     showToast(`Saved ${generatedBrief.stateName} trip brief.`);
   };
@@ -265,12 +680,18 @@ export default function App() {
 
   const importBackup = (e) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
       try {
         const parsed = JSON.parse(reader.result);
-        setData({ ...DEFAULT_DATA, ...parsed });
+        const sanitized = sanitizeAccountData(parsed);
+        if (!sanitized) {
+          showToast('Invalid JSON backup structure.');
+          return;
+        }
+        setData(sanitized);
         showToast('Backup restored successfully.');
       } catch {
         showToast('Invalid JSON backup file.');
@@ -279,10 +700,16 @@ export default function App() {
     reader.readAsText(file);
   };
 
-  const copyText = (key, text) => {
-    navigator.clipboard?.writeText(text);
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey(null), 1800);
+  const copyText = async (key, text) => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedKey(null), 1800);
+    } catch {
+      showToast('Unable to copy to clipboard on this browser.');
+    }
   };
 
   // Auth Screen
@@ -292,19 +719,23 @@ export default function App() {
         <div className="w-full max-w-md bg-white rounded-3xl shadow-xl border border-[#1B4332]/10 overflow-hidden">
           <div className="bg-[#1B4332] text-[#FAF8F5] p-8 relative">
             <div className="flex items-center gap-2 text-[#D4A373] text-xs font-semibold uppercase tracking-widest mb-2">
-              <Compass className="w-4 h-4" /> National Park Field Guide
+              <Compass className="w-4 h-4" aria-hidden="true" /> National Park Field Guide
             </div>
             <h1 className="font-serif text-4xl font-bold tracking-tight">Roam50</h1>
             <p className="text-sm text-[#FAF8F5]/80 mt-2">
-              Track all 50 U.S. states, stamp all 63 National Parks, and plan points-optimized trips from Tampa.
+              Track all 50 U.S. states, stamp all 63 National Parks, and compare journeys with fellow explorers.
             </p>
           </div>
           <form onSubmit={handleLogin} className="p-7 space-y-4">
             <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-[#1B4332]/70 mb-1.5">
+              <label
+                htmlFor="login-email"
+                className="block text-xs font-semibold uppercase tracking-wider text-[#1B4332]/75 mb-1.5"
+              >
                 Email
               </label>
               <input
+                id="login-email"
                 type="email"
                 required
                 value={emailInput}
@@ -314,10 +745,14 @@ export default function App() {
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-[#1B4332]/70 mb-1.5">
+              <label
+                htmlFor="login-password"
+                className="block text-xs font-semibold uppercase tracking-wider text-[#1B4332]/75 mb-1.5"
+              >
                 Password
               </label>
               <input
+                id="login-password"
                 type="password"
                 required
                 value={passwordInput}
@@ -328,14 +763,14 @@ export default function App() {
             </div>
             <button
               type="submit"
-              className="w-full py-3.5 rounded-xl bg-[#1B4332] text-white font-semibold hover:bg-[#2D6A4F] transition"
+              className="w-full min-h-[44px] py-3.5 rounded-xl bg-[#1B4332] text-white font-semibold hover:bg-[#2D6A4F] transition"
             >
               Sign In / Create Account
             </button>
             <button
               type="button"
               onClick={handleDemoLogin}
-              className="w-full py-3 rounded-xl border border-[#1B4332]/20 text-[#1B4332] font-semibold hover:bg-[#1B4332]/5 transition"
+              className="w-full min-h-[44px] py-3 rounded-xl border border-[#1B4332]/20 text-[#1B4332] font-semibold hover:bg-[#1B4332]/5 transition"
             >
               Preview Demo
             </button>
@@ -346,59 +781,56 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#FAF8F5] pb-24 md:pb-10">
+    <div className="min-h-screen bg-[#FAF8F5] pb-24 lg:pb-10">
       {/* Desktop Top Bar */}
       <header className="sticky top-0 z-30 bg-[#FAF8F5]/90 backdrop-blur-md border-b border-[#1B4332]/10">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
-          <div className="flex items-center gap-3">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 shrink-0">
             <div className="w-9 h-9 rounded-xl bg-[#1B4332] text-[#FAF8F5] flex items-center justify-center font-serif font-bold text-lg">
               R
             </div>
             <div>
               <span className="font-serif text-xl font-bold text-[#1B4332]">Roam50</span>
               <span className="ml-2 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#1B4332]/10 text-[#1B4332]">
-                {user.mode === 'demo' ? 'Demo' : 'Synced'}
+                {user.mode === 'demo' ? 'Demo' : 'Saved Locally'}
               </span>
             </div>
           </div>
 
-          <nav className="hidden md:flex items-center gap-1 bg-white p-1 rounded-2xl border border-[#1B4332]/10">
-            {[
-              { id: 'states', label: '50 States', icon: Map },
-              { id: 'parks', label: '63 Parks', icon: Trees },
-              { id: 'optimizer', label: 'Trip Optimizer', icon: Sparkles },
-              { id: 'profile', label: 'Profile & DNS', icon: User },
-            ].map((tab) => {
+          <nav className="hidden lg:flex items-center gap-1 bg-white p-1 rounded-2xl border border-[#1B4332]/10" aria-label="Main navigation">
+            {DESKTOP_TABS.map((tab) => {
               const Icon = tab.icon;
               const active = activeTab === tab.id;
               return (
                 <button
                   key={tab.id}
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
                   onClick={() => setActiveTab(tab.id)}
-                  className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition ${
-                    active ? 'bg-[#1B4332] text-white' : 'text-[#1F2933]/70 hover:text-[#1B4332]'
+                  className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-semibold transition ${
+                    active ? 'bg-[#1B4332] text-white' : 'text-[#1F2933]/75 hover:text-[#1B4332]'
                   }`}
                 >
-                  <Icon className="w-4 h-4" />
+                  <Icon className="w-4 h-4" aria-hidden="true" />
                   {tab.label}
                 </button>
               );
             })}
           </nav>
 
-          <div className="flex items-center gap-4">
+          <div className="flex items-center gap-4 shrink-0 tabular-nums">
             <div className="flex items-center gap-2">
               <ProgressRing value={visitedStatesCount} total={50} color="#C85A32" />
               <div className="leading-tight">
                 <div className="text-xs font-bold text-[#1B4332]">{visitedStatesCount}/50</div>
-                <div className="text-[10px] text-[#1F2933]/60">States</div>
+                <div className="text-[11px] text-[#1F2933]/70">States</div>
               </div>
             </div>
             <div className="hidden sm:flex items-center gap-2">
               <ProgressRing value={visitedParksCount} total={63} color="#1B4332" />
               <div className="leading-tight">
                 <div className="text-xs font-bold text-[#1B4332]">{visitedParksCount}/63</div>
-                <div className="text-[10px] text-[#1F2933]/60">Parks</div>
+                <div className="text-[11px] text-[#1F2933]/70">Parks</div>
               </div>
             </div>
           </div>
@@ -412,7 +844,7 @@ export default function App() {
             <section className="bg-[#1B4332] text-[#FAF8F5] rounded-3xl p-6 sm:p-8 topo-bg flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <p className="text-xs uppercase tracking-widest text-[#D4A373] font-semibold">50-State Atlas</p>
-                <h2 className="font-serif text-3xl font-bold mt-1">
+                <h2 className="font-serif text-3xl font-bold mt-1 tabular-nums">
                   {visitedStatesCount} Visited · {50 - visitedStatesCount} Remaining
                 </h2>
                 <p className="text-sm text-[#FAF8F5]/80 mt-1">
@@ -420,8 +852,9 @@ export default function App() {
                 </p>
               </div>
               <button
+                type="button"
                 onClick={load39Preset}
-                className="shrink-0 px-4 py-2.5 rounded-xl bg-[#C85A32] hover:bg-[#b54e29] text-white text-sm font-semibold transition"
+                className="min-h-[44px] shrink-0 px-4 py-2.5 rounded-xl bg-[#C85A32] hover:bg-[#b54e29] text-white text-sm font-semibold transition"
               >
                 Load 39-State Preset
               </button>
@@ -430,10 +863,7 @@ export default function App() {
             {/* Cartogram */}
             <section className="bg-white rounded-3xl p-4 sm:p-6 border border-[#1B4332]/10 overflow-x-auto">
               <div className="min-w-[640px] grid grid-cols-12 gap-1.5">
-                {Array.from({ length: 8 * 12 }).map((_, idx) => {
-                  const r = Math.floor(idx / 12);
-                  const c = idx % 12;
-                  const st = US_STATES.find((s) => s.row === r && s.col === c);
+                {CARTOGRAM_GRID.map((st, idx) => {
                   if (!st) return <div key={idx} className="aspect-square" />;
                   const status = data.states[st.code]?.status || 'remaining';
                   const bg =
@@ -445,47 +875,44 @@ export default function App() {
                   return (
                     <button
                       key={st.code}
+                      type="button"
                       onClick={() => setSelectedState(st)}
                       className={`aspect-square rounded-xl flex flex-col items-center justify-center font-bold text-xs transition relative ${bg}`}
                       title={`${st.name} (${status})`}
                     >
                       <span>{st.code}</span>
                       {st.nonstop && status !== 'visited' && (
-                        <span className="w-1.5 h-1.5 rounded-full bg-[#D4A373] absolute top-1.5 right-1.5" />
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#D4A373] absolute top-1.5 right-1.5" aria-hidden="true" />
                       )}
                     </button>
                   );
                 })}
               </div>
-              <div className="flex flex-wrap items-center gap-4 mt-4 text-xs text-[#1F2933]/70">
+              <div className="flex flex-wrap items-center gap-4 mt-4 text-xs text-[#1F2933]/75">
                 <span className="flex items-center gap-1.5">
-                  <span className="w-3 h-3 rounded bg-[#1B4332]" /> Visited
+                  <span className="w-3 h-3 rounded bg-[#1B4332]" aria-hidden="true" /> Visited
                 </span>
                 <span className="flex items-center gap-1.5">
-                  <span className="w-3 h-3 rounded bg-[#C85A32]" /> Next Up
+                  <span className="w-3 h-3 rounded bg-[#C85A32]" aria-hidden="true" /> Next Up
                 </span>
                 <span className="flex items-center gap-1.5">
-                  <span className="w-3 h-3 rounded bg-[#FAF8F5] border border-[#1B4332]/20" /> Remaining
+                  <span className="w-3 h-3 rounded bg-[#FAF8F5] border border-[#1B4332]/20" aria-hidden="true" /> Remaining
                 </span>
                 <span className="flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-[#D4A373]" /> Nonstop from TPA/PIE
+                  <span className="w-2 h-2 rounded-full bg-[#D4A373]" aria-hidden="true" /> Nonstop from TPA/PIE
                 </span>
               </div>
             </section>
 
             {/* Filter & List */}
             <div className="flex flex-wrap gap-2">
-              {[
-                { id: 'all', label: 'All (50)' },
-                { id: 'remaining', label: 'Remaining' },
-                { id: 'nonstop', label: 'Remaining + TPA/PIE Nonstop' },
-                { id: 'next', label: 'Next Up' },
-                { id: 'visited', label: 'Visited' },
-              ].map((f) => (
+              {STATE_FILTERS.map((f) => (
                 <button
                   key={f.id}
+                  type="button"
+                  aria-pressed={stateFilter === f.id}
                   onClick={() => setStateFilter(f.id)}
-                  className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition ${
+                  className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold transition ${
                     stateFilter === f.id
                       ? 'bg-[#1B4332] text-white'
                       : 'bg-white border border-[#1B4332]/15 text-[#1B4332]'
@@ -502,6 +929,7 @@ export default function App() {
                 return (
                   <button
                     key={st.code}
+                    type="button"
                     onClick={() => setSelectedState(st)}
                     className="text-left bg-white p-4 rounded-2xl border border-[#1B4332]/10 hover:border-[#C85A32] transition flex items-start justify-between gap-3"
                   >
@@ -514,7 +942,7 @@ export default function App() {
                           </span>
                         )}
                       </div>
-                      <p className="text-xs text-[#1F2933]/65 mt-1">
+                      <p className="text-xs text-[#1F2933]/70 mt-1">
                         {st.window} · {st.hike}
                       </p>
                     </div>
@@ -541,23 +969,27 @@ export default function App() {
           <>
             <section className="bg-[#1B4332] text-[#FAF8F5] rounded-3xl p-6 sm:p-8 topo-bg">
               <p className="text-xs uppercase tracking-widest text-[#D4A373] font-semibold">National Park Passport</p>
-              <h2 className="font-serif text-3xl font-bold mt-1">{visitedParksCount} of 63 Parks Stamped</h2>
+              <h2 className="font-serif text-3xl font-bold mt-1 tabular-nums">{visitedParksCount} of 63 Parks Stamped</h2>
               <div className="mt-4 flex flex-col sm:flex-row gap-3">
                 <div className="relative flex-1">
-                  <Search className="w-4 h-4 absolute left-3.5 top-3.5 text-[#1B4332]/50" />
+                  <Search className="w-4 h-4 absolute left-3.5 top-3.5 text-[#1B4332]/50" aria-hidden="true" />
                   <input
+                    type="search"
+                    aria-label="Search National Parks by name, state, or region"
                     value={parkSearch}
                     onChange={(e) => setParkSearch(e.target.value)}
                     placeholder="Search park, state, or region..."
-                    className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white text-[#1F2933] text-sm focus:outline-none"
+                    className="w-full min-h-[44px] pl-10 pr-4 py-2.5 rounded-xl bg-white text-[#1F2933] text-sm focus:outline-none"
                   />
                 </div>
                 <div className="flex gap-2">
                   {['all', 'visited', 'remaining'].map((f) => (
                     <button
                       key={f}
+                      type="button"
+                      aria-pressed={parkFilter === f}
                       onClick={() => setParkFilter(f)}
-                      className={`px-3.5 py-2 rounded-xl text-xs font-semibold capitalize ${
+                      className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-semibold capitalize ${
                         parkFilter === f ? 'bg-[#C85A32] text-white' : 'bg-white/15 text-white'
                       }`}
                     >
@@ -574,6 +1006,8 @@ export default function App() {
                 return (
                   <button
                     key={park.id}
+                    type="button"
+                    aria-pressed={visited}
                     onClick={() => togglePark(park.id)}
                     className={`text-left p-4 rounded-2xl border transition flex items-center justify-between gap-3 ${
                       visited
@@ -583,7 +1017,7 @@ export default function App() {
                   >
                     <div>
                       <div className="font-serif font-bold text-base">{park.name}</div>
-                      <div className={`text-xs mt-0.5 ${visited ? 'text-white/75' : 'text-[#1F2933]/60'}`}>
+                      <div className={`text-xs mt-0.5 ${visited ? 'text-white/80' : 'text-[#1F2933]/70'}`}>
                         {park.state} · {park.region} · {park.season}
                       </div>
                     </div>
@@ -591,6 +1025,7 @@ export default function App() {
                       className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${
                         visited ? 'bg-[#C85A32] text-white' : 'bg-[#FAF8F5] text-[#1B4332]/40'
                       }`}
+                      aria-hidden="true"
                     >
                       <Check className="w-4 h-4" />
                     </div>
@@ -599,6 +1034,24 @@ export default function App() {
               })}
             </div>
           </>
+        )}
+
+        {/* LEADERBOARD TAB */}
+        {activeTab === 'leaderboard' && (
+          <LeaderboardView
+            currentUserProfile={currentUserProfile}
+            explorers={leaderboardExplorers}
+            followingIds={data.followingIds || EMPTY_ARRAY}
+            nextStateCodes={nextStateCodes}
+            onToggleFollow={toggleFollow}
+            onImportFriend={importFriendProfile}
+            onRemoveFriend={removeImportedFriend}
+            onToggleVisibility={toggleLeaderboardVisibility}
+            onToggleStateNext={toggleStateNextFromComparison}
+            onTogglePark={toggleParkFromComparison}
+            onNavigateTab={setActiveTab}
+            showToast={showToast}
+          />
         )}
 
         {/* OPTIMIZER TAB */}
@@ -613,15 +1066,19 @@ export default function App() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase text-[#1B4332]/70 mb-1.5">
+                <label
+                  htmlFor="opt-target-state"
+                  className="block text-xs font-semibold uppercase text-[#1B4332]/75 mb-1.5"
+                >
                   Target State
                 </label>
                 <select
-                  value={optTarget}
+                  id="opt-target-state"
+                  value={effectiveOptTarget}
                   onChange={(e) => setOptTarget(e.target.value)}
-                  className="w-full px-3.5 py-3 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-sm font-medium"
+                  className="w-full min-h-[44px] px-3.5 py-3 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-sm font-medium"
                 >
-                  {(remainingStates.length ? remainingStates : US_STATES).map((s) => (
+                  {optimizerStateOptions.map((s) => (
                     <option key={s.code} value={s.code}>
                       {s.name} ({s.code}) {s.nonstop ? '· Nonstop TPA/PIE' : ''}
                     </option>
@@ -630,15 +1087,17 @@ export default function App() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase text-[#1B4332]/70 mb-1.5">
+                <span className="block text-xs font-semibold uppercase text-[#1B4332]/75 mb-1.5">
                   Trip Length
-                </label>
+                </span>
                 <div className="grid grid-cols-3 gap-2">
                   {['3', '4', '5'].map((d) => (
                     <button
                       key={d}
+                      type="button"
+                      aria-pressed={optDays === d}
                       onClick={() => setOptDays(d)}
-                      className={`py-2.5 rounded-xl text-sm font-semibold border ${
+                      className={`min-h-[44px] py-2.5 rounded-xl text-sm font-semibold border ${
                         optDays === d
                           ? 'bg-[#1B4332] text-white border-[#1B4332]'
                           : 'bg-[#FAF8F5] text-[#1B4332] border-[#1B4332]/15'
@@ -651,21 +1110,23 @@ export default function App() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase text-[#1B4332]/70 mb-1.5">
+                <span className="block text-xs font-semibold uppercase text-[#1B4332]/75 mb-1.5">
                   Points Currencies
-                </label>
+                </span>
                 <div className="flex flex-wrap gap-2">
                   {POINTS_OPTIONS.map((pt) => {
                     const active = optPoints.includes(pt);
                     return (
                       <button
                         key={pt}
+                        type="button"
+                        aria-pressed={active}
                         onClick={() =>
                           setOptPoints((prev) =>
                             prev.includes(pt) ? prev.filter((x) => x !== pt) : [...prev, pt]
                           )
                         }
-                        className={`px-3 py-1.5 rounded-full text-xs font-semibold transition ${
+                        className={`min-h-[38px] px-3 py-1.5 rounded-full text-xs font-semibold transition ${
                           active ? 'bg-[#C85A32] text-white' : 'bg-[#FAF8F5] text-[#1B4332] border border-[#1B4332]/15'
                         }`}
                       >
@@ -677,10 +1138,11 @@ export default function App() {
               </div>
 
               <button
+                type="button"
                 onClick={generateTripBrief}
-                className="w-full py-3.5 rounded-xl bg-[#1B4332] hover:bg-[#2D6A4F] text-white font-semibold flex items-center justify-center gap-2 transition"
+                className="w-full min-h-[44px] py-3.5 rounded-xl bg-[#1B4332] hover:bg-[#2D6A4F] text-white font-semibold flex items-center justify-center gap-2 transition"
               >
-                <Sparkles className="w-4 h-4" /> Generate Trip Brief
+                <Sparkles className="w-4 h-4" aria-hidden="true" /> Generate Trip Brief
               </button>
             </section>
 
@@ -697,23 +1159,24 @@ export default function App() {
                       </h3>
                     </div>
                     <button
+                      type="button"
                       onClick={saveBrief}
-                      className="px-3.5 py-2 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-xs font-semibold text-[#1B4332] flex items-center gap-1.5 hover:border-[#C85A32]"
+                      className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-xs font-semibold text-[#1B4332] flex items-center gap-1.5 hover:border-[#C85A32]"
                     >
-                      <Bookmark className="w-3.5 h-3.5" /> Save Brief
+                      <Bookmark className="w-3.5 h-3.5" aria-hidden="true" /> Save Brief
                     </button>
                   </div>
 
                   <div className="grid sm:grid-cols-2 gap-3">
                     <div className="p-4 rounded-2xl bg-[#FAF8F5]">
                       <div className="flex items-center gap-2 text-xs font-bold text-[#1B4332] mb-1">
-                        <Plane className="w-4 h-4 text-[#C85A32]" /> Flight Routing
+                        <Plane className="w-4 h-4 text-[#C85A32]" aria-hidden="true" /> Flight Routing
                       </div>
                       <p className="text-sm text-[#1F2933]/80">{generatedBrief.flight}</p>
                     </div>
                     <div className="p-4 rounded-2xl bg-[#FAF8F5]">
                       <div className="flex items-center gap-2 text-xs font-bold text-[#1B4332] mb-1">
-                        <Mountain className="w-4 h-4 text-[#C85A32]" /> Signature Hike & Window
+                        <Mountain className="w-4 h-4 text-[#C85A32]" aria-hidden="true" /> Signature Hike & Window
                       </div>
                       <p className="text-sm text-[#1F2933]/80">
                         {generatedBrief.hike} ({generatedBrief.window})
@@ -721,20 +1184,20 @@ export default function App() {
                     </div>
                     <div className="p-4 rounded-2xl bg-[#FAF8F5]">
                       <div className="flex items-center gap-2 text-xs font-bold text-[#1B4332] mb-1">
-                        <Coffee className="w-4 h-4 text-[#C85A32]" /> Coffee & Dining Filter
+                        <Coffee className="w-4 h-4 text-[#C85A32]" aria-hidden="true" /> Coffee & Dining Filter
                       </div>
                       <p className="text-sm text-[#1F2933]/80">{generatedBrief.coffeeAndDining}</p>
                     </div>
                     <div className="p-4 rounded-2xl bg-[#FAF8F5]">
                       <div className="flex items-center gap-2 text-xs font-bold text-[#1B4332] mb-1">
-                        <Utensils className="w-4 h-4 text-[#C85A32]" /> Points Strategy
+                        <Utensils className="w-4 h-4 text-[#C85A32]" aria-hidden="true" /> Points Strategy
                       </div>
                       <p className="text-sm text-[#1F2933]/80">{generatedBrief.pointsStrategy}</p>
                     </div>
                   </div>
                 </div>
               ) : (
-                <div className="bg-white rounded-3xl p-10 border border-dashed border-[#1B4332]/20 text-center text-sm text-[#1F2933]/60">
+                <div className="bg-white rounded-3xl p-10 border border-dashed border-[#1B4332]/20 text-center text-sm text-[#1F2933]/70">
                   Select a remaining state and tap <strong>Generate Trip Brief</strong> to build a tailored itinerary.
                 </div>
               )}
@@ -746,56 +1209,131 @@ export default function App() {
         {activeTab === 'profile' && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <section className="bg-white rounded-3xl p-6 border border-[#1B4332]/10 space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <div>
                   <h2 className="font-serif text-2xl font-bold text-[#1B4332]">Account & Backup</h2>
-                  <p className="text-xs text-[#1F2933]/65 mt-0.5">{user.email}</p>
+                  <p className="text-xs text-[#1F2933]/70 mt-0.5">{user.email}</p>
                 </div>
                 <button
+                  type="button"
                   onClick={handleLogout}
-                  className="px-3.5 py-2 rounded-xl border border-[#1B4332]/15 text-xs font-semibold text-[#1B4332] flex items-center gap-1.5"
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#1B4332]/15 text-xs font-semibold text-[#1B4332] flex items-center gap-1.5"
                 >
-                  <LogOut className="w-3.5 h-3.5" /> Sign Out
+                  <LogOut className="w-3.5 h-3.5" aria-hidden="true" /> Sign Out
                 </button>
               </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-[#1B4332]/10">
+                <div>
+                  <label
+                    htmlFor="profile-display-name"
+                    className="block text-[11px] font-semibold uppercase text-[#1B4332]/75 mb-1"
+                  >
+                    Display Name
+                  </label>
+                  <input
+                    id="profile-display-name"
+                    value={data.profile?.name || ''}
+                    onChange={(e) => updateProfileField('name', e.target.value.slice(0, 40))}
+                    placeholder={defaultNameFromEmail(user.email)}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-sm focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="profile-handle"
+                    className="block text-[11px] font-semibold uppercase text-[#1B4332]/75 mb-1"
+                  >
+                    Handle
+                  </label>
+                  <input
+                    id="profile-handle"
+                    value={data.profile?.handle || ''}
+                    onChange={(e) => updateProfileField('handle', e.target.value.slice(0, 24))}
+                    placeholder={defaultHandleFromEmail(user.email)}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="profile-airport"
+                    className="block text-[11px] font-semibold uppercase text-[#1B4332]/75 mb-1"
+                  >
+                    Home Airport
+                  </label>
+                  <input
+                    id="profile-airport"
+                    value={data.profile?.homeAirport || ''}
+                    onChange={(e) =>
+                      updateProfileField('homeAirport', e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5))
+                    }
+                    placeholder="TPA"
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
+                  />
+                </div>
+              </div>
+              <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/10 cursor-pointer">
+                <div>
+                  <div className="text-xs font-bold text-[#1B4332]">Show on Explorers Field Board</div>
+                  <div className="text-[11px] text-[#1F2933]/75">
+                    Share your display name & totals with other accounts on this device (never email or notes)
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={data.profile?.isPublic !== false}
+                  onChange={toggleLeaderboardVisibility}
+                  className="w-4 h-4 accent-[#1B4332] shrink-0"
+                />
+              </label>
               <div className="flex flex-wrap gap-3 pt-2">
                 <button
+                  type="button"
                   onClick={exportBackup}
-                  className="px-4 py-2.5 rounded-xl bg-[#1B4332] text-white text-xs font-semibold flex items-center gap-2"
+                  className="min-h-[44px] px-4 py-2.5 rounded-xl bg-[#1B4332] text-white text-xs font-semibold flex items-center gap-2"
                 >
-                  <Download className="w-4 h-4" /> Export JSON Backup
+                  <Download className="w-4 h-4" aria-hidden="true" /> Export JSON Backup
                 </button>
-                <label className="px-4 py-2.5 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-[#1B4332] text-xs font-semibold flex items-center gap-2 cursor-pointer">
-                  <Upload className="w-4 h-4" /> Import JSON Backup
-                  <input type="file" accept="application/json" onChange={importBackup} className="hidden" />
+                <label className="min-h-[44px] px-4 py-2.5 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-[#1B4332] text-xs font-semibold flex items-center gap-2 cursor-pointer focus-within:ring-2 focus-within:ring-[#1B4332]">
+                  <Upload className="w-4 h-4" aria-hidden="true" /> Import JSON Backup
+                  <input type="file" accept="application/json" onChange={importBackup} className="sr-only" />
                 </label>
               </div>
             </section>
 
             <section className="bg-white rounded-3xl p-6 border border-[#1B4332]/10 space-y-3">
               <h2 className="font-serif text-2xl font-bold text-[#1B4332]">Host on roam50.furqan.one</h2>
-              <p className="text-xs text-[#1F2933]/70">
-                Add this CNAME record in Spaceship DNS Management after importing the repo into Vercel:
+              <p className="text-xs text-[#1F2933]/75">
+                DNS CNAME record configured in Spaceship for Vercel hosting:
               </p>
-              <div className="p-3.5 rounded-2xl bg-[#FAF8F5] border border-[#1B4332]/10 text-xs font-mono space-y-1.5">
-                <div className="flex justify-between items-center">
+              <div className="p-3.5 rounded-2xl bg-[#FAF8F5] border border-[#1B4332]/10 text-xs font-mono space-y-2">
+                <div className="flex justify-between items-center gap-2">
                   <span>Type: CNAME | Host: roam50</span>
                   <button
+                    type="button"
                     onClick={() => copyText('host', 'roam50')}
-                    className="text-[#C85A32] font-sans font-semibold flex items-center gap-1"
+                    className="text-[#C85A32] font-sans font-semibold flex items-center gap-1 py-1"
                   >
-                    {copiedKey === 'host' ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    Copy
+                    {copiedKey === 'host' ? (
+                      <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    {copiedKey === 'host' ? 'Copied' : 'Copy'}
                   </button>
                 </div>
-                <div className="flex justify-between items-center">
-                  <span>Value: cname.vercel-dns.com</span>
+                <div className="flex justify-between items-center gap-2">
+                  <span className="truncate">Value: 7f22db70a58920ba.vercel-dns-017.com</span>
                   <button
-                    onClick={() => copyText('val', 'cname.vercel-dns.com')}
-                    className="text-[#C85A32] font-sans font-semibold flex items-center gap-1"
+                    type="button"
+                    onClick={() => copyText('val', '7f22db70a58920ba.vercel-dns-017.com')}
+                    className="text-[#C85A32] font-sans font-semibold flex items-center gap-1 py-1 shrink-0"
                   >
-                    {copiedKey === 'val' ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    Copy
+                    {copiedKey === 'val' ? (
+                      <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    {copiedKey === 'val' ? 'Copied' : 'Copy'}
                   </button>
                 </div>
               </div>
@@ -807,29 +1345,38 @@ export default function App() {
       {/* State Detail Drawer */}
       {selectedState && (
         <div
-          className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
           onClick={() => setSelectedState(null)}
         >
           <div
-            className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-6 space-y-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="state-dialog-title"
+            className="w-full sm:max-w-md max-h-[88vh] overflow-y-auto bg-white rounded-t-3xl sm:rounded-3xl p-6 pb-safe space-y-4 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
+            <div className="w-10 h-1 rounded-full bg-[#1B4332]/20 mx-auto -mt-2 sm:hidden" aria-hidden="true" />
             <div className="flex items-start justify-between">
               <div>
                 <span className="text-xs font-semibold uppercase tracking-wider text-[#C85A32]">
                   {selectedState.region} · {selectedState.window}
                 </span>
-                <h3 className="font-serif text-3xl font-bold text-[#1B4332]">{selectedState.name}</h3>
+                <h3 id="state-dialog-title" className="font-serif text-3xl font-bold text-[#1B4332]">
+                  {selectedState.name}
+                </h3>
               </div>
               <button
+                ref={stateCloseRef}
+                type="button"
                 onClick={() => setSelectedState(null)}
-                className="p-2 rounded-full bg-[#FAF8F5] text-[#1B4332]"
+                aria-label="Close state details"
+                className="w-10 h-10 rounded-full bg-[#FAF8F5] text-[#1B4332] flex items-center justify-center"
               >
-                <X className="w-4 h-4" />
+                <X className="w-4 h-4" aria-hidden="true" />
               </button>
             </div>
 
-            <p className="text-sm text-[#1F2933]/75">
+            <p className="text-sm text-[#1F2933]/80">
               <strong>Top Hike:</strong> {selectedState.hike}
             </p>
 
@@ -839,8 +1386,10 @@ export default function App() {
                 return (
                   <button
                     key={st}
+                    type="button"
+                    aria-pressed={active}
                     onClick={() => updateStateStatus(selectedState.code, st)}
-                    className={`py-2.5 rounded-xl text-xs font-semibold capitalize border transition ${
+                    className={`min-h-[44px] py-2.5 rounded-xl text-xs font-semibold capitalize border transition ${
                       active
                         ? 'bg-[#1B4332] text-white border-[#1B4332]'
                         : 'bg-[#FAF8F5] text-[#1B4332] border-[#1B4332]/15'
@@ -853,10 +1402,14 @@ export default function App() {
             </div>
 
             <div>
-              <label className="block text-xs font-semibold uppercase text-[#1B4332]/70 mb-1">
+              <label
+                htmlFor="state-trip-notes"
+                className="block text-xs font-semibold uppercase text-[#1B4332]/75 mb-1"
+              >
                 Trip Notes
               </label>
               <textarea
+                id="state-trip-notes"
                 rows={3}
                 value={data.states[selectedState.code]?.notes || ''}
                 onChange={(e) => updateStateNotes(selectedState.code, e.target.value)}
@@ -870,39 +1423,44 @@ export default function App() {
 
       {/* Toast */}
       {toast && (
-        <div className="fixed bottom-20 md:bottom-6 right-4 z-50 bg-[#1B4332] text-white px-4 py-3 rounded-2xl shadow-xl flex items-center gap-3 text-sm">
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 lg:bottom-6 right-4 z-50 bg-[#1B4332] text-white px-4 py-3 rounded-2xl shadow-xl flex items-center gap-3 text-sm"
+        >
           <span>{toast.message}</span>
           {toast.withUndo && (
             <button
+              type="button"
               onClick={undoPreset}
               className="px-2.5 py-1 rounded-lg bg-[#C85A32] text-white text-xs font-semibold flex items-center gap-1"
             >
-              <RotateCcw className="w-3 h-3" /> Undo
+              <RotateCcw className="w-3 h-3" aria-hidden="true" /> Undo
             </button>
           )}
         </div>
       )}
 
       {/* Mobile Bottom Nav */}
-      <nav className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/90 backdrop-blur-md border-t border-[#1B4332]/10 pb-safe">
-        <div className="grid grid-cols-4 px-2 pt-2">
-          {[
-            { id: 'states', label: 'States', icon: Map },
-            { id: 'parks', label: 'Parks', icon: Trees },
-            { id: 'optimizer', label: 'Plan', icon: Sparkles },
-            { id: 'profile', label: 'Profile', icon: User },
-          ].map((tab) => {
+      <nav
+        className="lg:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur-md border-t border-[#1B4332]/10 pb-safe"
+        aria-label="Mobile navigation"
+      >
+        <div className="grid grid-cols-5 px-1 pt-2">
+          {MOBILE_TABS.map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
             return (
               <button
                 key={tab.id}
+                type="button"
+                aria-current={active ? 'page' : undefined}
                 onClick={() => setActiveTab(tab.id)}
-                className={`flex flex-col items-center justify-center py-1.5 gap-1 text-[11px] font-semibold ${
-                  active ? 'text-[#C85A32]' : 'text-[#1B4332]/60'
+                className={`min-h-[44px] flex flex-col items-center justify-center py-1 gap-1 text-[11px] font-semibold ${
+                  active ? 'text-[#C85A32]' : 'text-[#1B4332]/70'
                 }`}
               >
-                <Icon className="w-5 h-5" />
+                <Icon className="w-5 h-5" aria-hidden="true" />
                 {tab.label}
               </button>
             );
