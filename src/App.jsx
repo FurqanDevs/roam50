@@ -11,13 +11,11 @@ import {
   Utensils,
   Download,
   Upload,
-  Copy,
   X,
   RotateCcw,
   LogOut,
   Compass,
   Search,
-  CheckCircle2,
   Bookmark,
   Trophy,
 } from 'lucide-react';
@@ -61,7 +59,7 @@ const DESKTOP_TABS = [
   { id: 'parks', label: '63 Parks', icon: Trees },
   { id: 'leaderboard', label: 'Explorers', icon: Trophy },
   { id: 'optimizer', label: 'Trip Optimizer', icon: Sparkles },
-  { id: 'profile', label: 'Profile & DNS', icon: User },
+  { id: 'profile', label: 'Profile', icon: User },
 ];
 
 const MOBILE_TABS = [
@@ -299,7 +297,6 @@ export default function App() {
   const [parkFilter, setParkFilter] = useState('all');
   const [undoSnapshot, setUndoSnapshot] = useState(null);
   const [toast, setToast] = useState(null);
-  const [copiedKey, setCopiedKey] = useState(null);
 
   // Optimizer state
   const [optTarget, setOptTarget] = useState('AR');
@@ -308,7 +305,6 @@ export default function App() {
   const [generatedBrief, setGeneratedBrief] = useState(null);
 
   const toastTimerRef = useRef(null);
-  const copyTimerRef = useRef(null);
   const stateCloseRef = useRef(null);
 
   const visitedStateCodes = useMemo(
@@ -415,7 +411,6 @@ export default function App() {
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, []);
 
@@ -698,18 +693,6 @@ export default function App() {
       }
     };
     reader.readAsText(file);
-  };
-
-  const copyText = async (key, text) => {
-    try {
-      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(key);
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = setTimeout(() => setCopiedKey(null), 1800);
-    } catch {
-      showToast('Unable to copy to clipboard on this browser.');
-    }
   };
 
   // Auth Screen
@@ -1205,9 +1188,9 @@ export default function App() {
           </div>
         )}
 
-        {/* PROFILE & DNS TAB */}
+        {/* PROFILE TAB */}
         {activeTab === 'profile' && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="max-w-2xl">
             <section className="bg-white rounded-3xl p-6 border border-[#1B4332]/10 space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <div>
@@ -1297,45 +1280,6 @@ export default function App() {
                   <Upload className="w-4 h-4" aria-hidden="true" /> Import JSON Backup
                   <input type="file" accept="application/json" onChange={importBackup} className="sr-only" />
                 </label>
-              </div>
-            </section>
-
-            <section className="bg-white rounded-3xl p-6 border border-[#1B4332]/10 space-y-3">
-              <h2 className="font-serif text-2xl font-bold text-[#1B4332]">Host on roam50.furqan.one</h2>
-              <p className="text-xs text-[#1F2933]/75">
-                DNS CNAME record configured in Spaceship for Vercel hosting:
-              </p>
-              <div className="p-3.5 rounded-2xl bg-[#FAF8F5] border border-[#1B4332]/10 text-xs font-mono space-y-2">
-                <div className="flex justify-between items-center gap-2">
-                  <span>Type: CNAME | Host: roam50</span>
-                  <button
-                    type="button"
-                    onClick={() => copyText('host', 'roam50')}
-                    className="text-[#C85A32] font-sans font-semibold flex items-center gap-1 py-1"
-                  >
-                    {copiedKey === 'host' ? (
-                      <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                    )}
-                    {copiedKey === 'host' ? 'Copied' : 'Copy'}
-                  </button>
-                </div>
-                <div className="flex justify-between items-center gap-2">
-                  <span className="truncate">Value: 7f22db70a58920ba.vercel-dns-017.com</span>
-                  <button
-                    type="button"
-                    onClick={() => copyText('val', '7f22db70a58920ba.vercel-dns-017.com')}
-                    className="text-[#C85A32] font-sans font-semibold flex items-center gap-1 py-1 shrink-0"
-                  >
-                    {copiedKey === 'val' ? (
-                      <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                    )}
-                    {copiedKey === 'val' ? 'Copied' : 'Copy'}
-                  </button>
-                </div>
               </div>
             </section>
           </div>
