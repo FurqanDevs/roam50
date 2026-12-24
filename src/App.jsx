@@ -32,6 +32,8 @@ import {
   Eye,
   EyeOff,
   MessageSquarePlus,
+  Clock,
+  AlertCircle,
 } from 'lucide-react';
 import { US_STATES } from './data/statesData';
 import { NATIONAL_PARKS } from './data/parksData';
@@ -57,6 +59,11 @@ import BulkSelectToolbar from './components/BulkSelectToolbar';
 import Roam50Logo, { Roam50Mark } from './components/Roam50Logo';
 import FeedbackModal from './components/FeedbackModal';
 import { INITIAL_FEEDBACK_DRAFT } from './lib/feedbackContext';
+import {
+  parseAuthRedirectError,
+  stripAuthErrorFromUrl,
+  mapSupabaseAuthError,
+} from './lib/authErrors';
 import { useDialogModal } from './hooks/useDialogModal';
 
 const LeaderboardView = lazy(() => import('./components/LeaderboardView'));
@@ -365,6 +372,48 @@ function ProgressRing({ value, total, color = '#C85A32', size = 28 }) {
   );
 }
 
+function AuthErrorAlert({ error, onSwitchToPassword }) {
+  if (!error || !error.message) return null;
+  const isSoftNotice = error.kind === 'rate_limit' || error.kind === 'cooldown';
+
+  return (
+    <div
+      role={isSoftNotice ? 'status' : 'alert'}
+      aria-live={isSoftNotice ? 'polite' : undefined}
+      className={`rounded-xl border px-3.5 py-3 text-xs ${
+        isSoftNotice
+          ? 'bg-amber-50 border-amber-200 text-amber-950'
+          : 'bg-red-50 border-red-200 text-red-800'
+      }`}
+    >
+      <div className="flex items-start gap-2.5">
+        {isSoftNotice ? (
+          <Clock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+        ) : (
+          <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+        )}
+        <div className="min-w-0 flex-1 space-y-2">
+          <p className="font-medium leading-relaxed">{error.message}</p>
+          {error.suggestPasswordFallback && typeof onSwitchToPassword === 'function' && (
+            <button
+              type="button"
+              onClick={onSwitchToPassword}
+              className={`inline-flex items-center justify-center gap-1.5 min-h-[44px] px-3.5 py-2 rounded-lg text-xs font-semibold border transition ${
+                isSoftNotice
+                  ? 'border-amber-300 bg-white/90 hover:bg-white text-amber-950'
+                  : 'border-red-200 bg-white/90 hover:bg-white text-red-800'
+              }`}
+            >
+              <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+              Sign in with Password
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [authLoading, setAuthLoading] = useState(isSupabaseConfigured);
   const [user, setUser] = useState(() => {
@@ -390,7 +439,10 @@ export default function App() {
   const [showPassword, setShowPassword] = useState(false);
   const [authNotice, setAuthNotice] = useState(null); // { kind: 'magic' | 'signup' | 'reset', email: string }
   const [authSubmitting, setAuthSubmitting] = useState(false);
-  const [authError, setAuthError] = useState('');
+  const [authError, setAuthError] = useState(null); // null | { kind, code?, message, suggestPasswordFallback? }
+  const [authRedirectError, setAuthRedirectError] = useState(() =>
+    parseAuthRedirectError(typeof window !== 'undefined' ? window.location : {})
+  );
   const [resendCooldown, setResendCooldown] = useState(0);
   const [passwordRecoveryMode, setPasswordRecoveryMode] = useState(false);
   const [recoveryPassword, setRecoveryPassword] = useState('');
@@ -463,25 +515,11 @@ export default function App() {
   const mobileMoreBtnRef = useRef(null);
   const profileFeedbackBtnRef = useRef(null);
   const feedbackFallbackFocusRef = useRef(null);
+  const loginEmailInputRef = useRef(null);
+  const loginPasswordInputRef = useRef(null);
+  const demoRedirectToastShownRef = useRef(false);
 
   const isCloudMode = user?.mode === 'cloud' && Boolean(user?.id) && isSupabaseConfigured;
-
-  // Capture optional ?follow=@handle invite link across sign-in redirects
-  useEffect(() => {
-    try {
-      const params = new URLSearchParams(window.location.search);
-      const followParam = params.get('follow');
-      if (followParam && followParam.trim()) {
-        sessionStorage.setItem(PENDING_FOLLOW_KEY, normalizeHandle(followParam, 'explorer'));
-        params.delete('follow');
-        const nextSearch = params.toString();
-        const cleanUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
-        window.history.replaceState({}, '', cleanUrl);
-      }
-    } catch {
-      // ignore URL/sessionStorage errors
-    }
-  }, []);
 
   // Magic Link resend cooldown countdown
   useEffect(() => {
@@ -555,6 +593,43 @@ export default function App() {
     }, withUndo ? 7000 : 5000);
   }, []);
 
+  // Capture optional ?follow=@handle invite link & strip auth redirect error params cleanly
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const followParam = params.get('follow');
+      let searchChanged = false;
+      if (followParam && followParam.trim()) {
+        sessionStorage.setItem(PENDING_FOLLOW_KEY, normalizeHandle(followParam, 'explorer'));
+        params.delete('follow');
+        searchChanged = true;
+      }
+      const nextSearch = searchChanged
+        ? params.toString()
+          ? `?${params.toString()}`
+          : ''
+        : window.location.search;
+      const stripped = stripAuthErrorFromUrl({
+        pathname: window.location.pathname,
+        search: nextSearch,
+        hash: window.location.hash,
+      });
+      if (searchChanged || stripped.changed) {
+        window.history.replaceState({}, '', stripped.cleanUrl);
+      }
+    } catch {
+      // ignore URL/sessionStorage errors
+    }
+
+    if (userRef.current?.mode === 'demo' && authRedirectError && !demoRedirectToastShownRef.current) {
+      demoRedirectToastShownRef.current = true;
+      setAuthRedirectError(null);
+      showToast('That sign-in link expired. Sign out of Demo mode to request a new link.');
+    }
+    // Intentionally inspect initial redirect state once on mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showToast]);
+
   // Supabase Auth session restore & listener (handles Magic Link return seamlessly)
   useEffect(() => {
     if (!isSupabaseConfigured || !supabase) {
@@ -569,6 +644,10 @@ export default function App() {
       const hashHasRecovery = Boolean(window.location.hash && window.location.hash.includes('type=recovery'));
       if (eventName === 'PASSWORD_RECOVERY' || (hashHasRecovery && session?.user?.id)) {
         setPasswordRecoveryMode(true);
+      }
+      if (session?.user?.id) {
+        setAuthRedirectError(null);
+        setAuthError(null);
       }
       if (session?.user?.id && session.user.email) {
         const cloudUser = {
@@ -586,7 +665,8 @@ export default function App() {
           window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}`);
         }
         setAuthNotice(null);
-        setAuthError('');
+        setAuthRedirectError(null);
+        setAuthError(null);
         setPasswordInput('');
         setConfirmPasswordInput('');
         setUser((prev) =>
@@ -1022,6 +1102,14 @@ export default function App() {
     setConfirmPasswordInput('');
   };
 
+  const applyMappedAuthError = (error, context) => {
+    const mapped = mapSupabaseAuthError(error, context);
+    setAuthError(mapped);
+    if (mapped.retryAfterSeconds) {
+      setResendCooldown((prev) => Math.max(prev, mapped.retryAfterSeconds));
+    }
+  };
+
   const sendMagicLink = async (emailRaw) => {
     const email = normalizeEmail(emailRaw);
     if (!email) return;
@@ -1032,7 +1120,7 @@ export default function App() {
     }
 
     setAuthSubmitting(true);
-    setAuthError('');
+    setAuthError(null);
     try {
       const { error } = await supabase.auth.signInWithOtp({
         email,
@@ -1042,13 +1130,13 @@ export default function App() {
         },
       });
       if (error) {
-        setAuthError(error.message || 'Could not send magic link. Please try again.');
+        applyMappedAuthError(error, 'magic');
         return;
       }
       setAuthNotice({ kind: 'magic', email });
       setResendCooldown(60);
-    } catch {
-      setAuthError('Network error while sending magic link. Please check your connection.');
+    } catch (err) {
+      applyMappedAuthError(err, 'magic');
     } finally {
       setAuthSubmitting(false);
     }
@@ -1057,28 +1145,36 @@ export default function App() {
   const sendPasswordReset = async (emailRaw) => {
     const email = normalizeEmail(emailRaw);
     if (!email) {
-      setAuthError('Enter your email address first so we know where to send the reset link.');
+      setAuthError({
+        kind: 'auth',
+        message: 'Enter your email address first so we know where to send the reset link.',
+        suggestPasswordFallback: false,
+      });
       return;
     }
     if (!isSupabaseConfigured || !supabase) {
-      setAuthError('Password reset requires cloud sync to be configured.');
+      setAuthError({
+        kind: 'auth',
+        message: 'Password reset requires cloud sync to be configured.',
+        suggestPasswordFallback: false,
+      });
       return;
     }
 
     setAuthSubmitting(true);
-    setAuthError('');
+    setAuthError(null);
     try {
       const { error } = await supabase.auth.resetPasswordForEmail(email, {
         redirectTo: window.location.origin,
       });
       if (error) {
-        setAuthError(error.message || 'Could not send password reset email. Please try again.');
+        applyMappedAuthError(error, 'reset');
         return;
       }
       setAuthNotice({ kind: 'reset', email });
       setResendCooldown(60);
-    } catch {
-      setAuthError('Network error while sending reset email. Please check your connection.');
+    } catch (err) {
+      applyMappedAuthError(err, 'reset');
     } finally {
       setAuthSubmitting(false);
     }
@@ -1089,7 +1185,7 @@ export default function App() {
     if (!email || !isSupabaseConfigured || !supabase) return;
 
     setAuthSubmitting(true);
-    setAuthError('');
+    setAuthError(null);
     try {
       const { error } = await supabase.auth.resend({
         type: 'signup',
@@ -1097,12 +1193,12 @@ export default function App() {
         options: { emailRedirectTo: window.location.origin },
       });
       if (error) {
-        setAuthError(error.message || 'Could not resend confirmation email.');
+        applyMappedAuthError(error, 'resend');
         return;
       }
       setResendCooldown(60);
-    } catch {
-      setAuthError('Network error while resending confirmation email.');
+    } catch (err) {
+      applyMappedAuthError(err, 'resend');
     } finally {
       setAuthSubmitting(false);
     }
@@ -1123,21 +1219,33 @@ export default function App() {
     }
 
     if (!passwordInput) {
-      setAuthError('Please enter your password.');
+      setAuthError({
+        kind: 'auth',
+        message: 'Please enter your password.',
+        suggestPasswordFallback: false,
+      });
       return;
     }
 
     if (passwordView === 'signup') {
       if (passwordInput.length < 8) {
-        setAuthError('Password must be at least 8 characters long.');
+        setAuthError({
+          kind: 'auth',
+          message: 'Password must be at least 8 characters long.',
+          suggestPasswordFallback: false,
+        });
         return;
       }
       if (passwordInput !== confirmPasswordInput) {
-        setAuthError('Passwords do not match.');
+        setAuthError({
+          kind: 'auth',
+          message: 'Passwords do not match.',
+          suggestPasswordFallback: false,
+        });
         return;
       }
       setAuthSubmitting(true);
-      setAuthError('');
+      setAuthError(null);
       try {
         const { data: signUpData, error } = await supabase.auth.signUp({
           email,
@@ -1147,7 +1255,7 @@ export default function App() {
           },
         });
         if (error) {
-          setAuthError(error.message || 'Could not create your account. Please try again.');
+          applyMappedAuthError(error, 'signup');
           return;
         }
         setPasswordInput('');
@@ -1158,16 +1266,20 @@ export default function App() {
         }
         // Supabase returns empty identities when an account already exists (anti-enumeration)
         if (signUpData?.user && Array.isArray(signUpData.user.identities) && signUpData.user.identities.length === 0) {
-          setAuthError(
-            'An account with this email already exists. Try signing in with Password, using Forgot Password, or signing in with a Magic Link.'
-          );
+          setAuthError({
+            kind: 'auth',
+            code: 'user_exists',
+            message:
+              'An account with this email already exists. Try signing in with Password, using Forgot Password, or signing in with a Magic Link.',
+            suggestPasswordFallback: false,
+          });
           setPasswordView('signin');
           return;
         }
         setAuthNotice({ kind: 'signup', email });
         setResendCooldown(60);
-      } catch {
-        setAuthError('Network error while creating your account. Please check your connection.');
+      } catch (err) {
+        applyMappedAuthError(err, 'signup');
       } finally {
         setAuthSubmitting(false);
       }
@@ -1176,35 +1288,64 @@ export default function App() {
 
     // Sign in with existing email + password
     setAuthSubmitting(true);
-    setAuthError('');
+    setAuthError(null);
     try {
       const { error } = await supabase.auth.signInWithPassword({
         email,
         password: passwordInput,
       });
       if (error) {
-        const msg = (error.message || '').toLowerCase();
-        if (msg.includes('invalid login credentials')) {
-          setAuthError(
-            'Invalid email or password. If you signed up with a Magic Link, sign in via Magic Link or use Forgot Password to set a password.'
-          );
-        } else if (msg.includes('email not confirmed')) {
-          setAuthError('Please confirm your email first using the link in your inbox, or sign in with a Magic Link.');
-        } else {
-          setAuthError(error.message || 'Could not sign in. Please try again.');
-        }
+        applyMappedAuthError(error, 'signin');
         return;
       }
       setPasswordInput('');
-    } catch {
-      setAuthError('Network error while signing in. Please check your connection.');
+    } catch (err) {
+      applyMappedAuthError(err, 'signin');
     } finally {
       setAuthSubmitting(false);
     }
   };
 
+  const handleRequestFreshLink = () => {
+    setAuthRedirectError(null);
+    setAuthError(null);
+    setAuthMethod('magic');
+    setPasswordInput('');
+    setConfirmPasswordInput('');
+    requestAnimationFrame(() => {
+      loginEmailInputRef.current?.focus();
+    });
+  };
+
+  const handleFallbackToPassword = () => {
+    const preservedEmail = emailInput.trim() || authNotice?.email || '';
+    if (preservedEmail && !emailInput.trim()) {
+      setEmailInput(preservedEmail);
+    }
+    setAuthNotice(null);
+    setAuthRedirectError(null);
+    setAuthError(null);
+    setAuthMethod('password');
+    setPasswordView('signin');
+    requestAnimationFrame(() => {
+      if (preservedEmail) {
+        loginPasswordInputRef.current?.focus();
+      } else {
+        loginEmailInputRef.current?.focus();
+      }
+    });
+  };
+
+  const handleDismissRedirectError = () => {
+    setAuthRedirectError(null);
+    requestAnimationFrame(() => {
+      loginEmailInputRef.current?.focus();
+    });
+  };
+
   const handleLogin = (e) => {
     e.preventDefault();
+    setAuthRedirectError(null);
     if (authMethod === 'password') {
       handlePasswordSubmit();
     } else {
@@ -1228,15 +1369,15 @@ export default function App() {
     try {
       const { error } = await supabase.auth.updateUser({ password: recoveryPassword });
       if (error) {
-        setRecoveryError(error.message || 'Could not update password. Please try again.');
+        setRecoveryError(mapSupabaseAuthError(error, 'recovery').message);
         return;
       }
       setRecoveryPassword('');
       setRecoveryConfirm('');
       setPasswordRecoveryMode(false);
       showToast('Password updated! You can now sign in with email & password.');
-    } catch {
-      setRecoveryError('Network error while updating password. Please try again.');
+    } catch (err) {
+      setRecoveryError(mapSupabaseAuthError(err, 'recovery').message);
     } finally {
       setRecoverySaving(false);
     }
@@ -1258,7 +1399,7 @@ export default function App() {
     try {
       const { error } = await supabase.auth.updateUser({ password: profileNewPassword });
       if (error) {
-        setProfilePasswordError(error.message || 'Could not save password. Please try again.');
+        setProfilePasswordError(mapSupabaseAuthError(error, 'profile_password').message);
         return;
       }
       setProfileNewPassword('');
@@ -1266,8 +1407,8 @@ export default function App() {
       setProfileShowPassword(false);
       setProfilePasswordOpen(false);
       showToast('Password saved! You can now sign in with Password or Magic Link.');
-    } catch {
-      setProfilePasswordError('Network error while saving password. Please try again.');
+    } catch (err) {
+      setProfilePasswordError(mapSupabaseAuthError(err, 'profile_password').message);
     } finally {
       setProfilePasswordSaving(false);
     }
@@ -1283,6 +1424,8 @@ export default function App() {
     }
     const loaded = loadAccountData(email);
     lastSavedDataRef.current = loaded;
+    setAuthRedirectError(null);
+    setAuthError(null);
     setUser(u);
     setData(loaded);
   };
@@ -1353,7 +1496,8 @@ export default function App() {
     setConfirmPasswordInput('');
     setShowPassword(false);
     setAuthNotice(null);
-    setAuthError('');
+    setAuthRedirectError(null);
+    setAuthError(null);
     setPasswordRecoveryMode(false);
     setRecoveryPassword('');
     setRecoveryConfirm('');
@@ -2148,11 +2292,7 @@ export default function App() {
                 <p className="text-xs text-[#1F2933]/70">{noticeDetail}</p>
               </div>
 
-              {authError && (
-                <p role="alert" className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
-                  {authError}
-                </p>
-              )}
+              <AuthErrorAlert error={authError} onSwitchToPassword={handleFallbackToPassword} />
 
               <div className="space-y-2.5">
                 <button
@@ -2175,7 +2315,7 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setAuthNotice(null);
-                    setAuthError('');
+                    setAuthError(null);
                     if (authNotice.kind === 'signup' || authNotice.kind === 'reset') {
                       setAuthMethod('password');
                       setPasswordView('signin');
@@ -2191,6 +2331,62 @@ export default function App() {
             </div>
           ) : (
             <form onSubmit={handleLogin} className="p-7 space-y-4">
+              {authRedirectError && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="rounded-2xl bg-amber-50 border border-amber-200/90 p-4 text-amber-950 space-y-3"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      {authRedirectError.kind === 'expired_link' ? (
+                        <Clock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+                      ) : (
+                        <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+                      )}
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-amber-950 leading-snug">
+                          {authRedirectError.title}
+                        </p>
+                        <p className="text-xs text-amber-900/90 leading-relaxed mt-1">
+                          {authRedirectError.message}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleDismissRedirectError}
+                      aria-label="Dismiss sign-in link notice"
+                      className="w-11 h-11 -mr-2 -mt-2 shrink-0 rounded-xl text-amber-800/80 hover:text-amber-950 hover:bg-amber-100/80 flex items-center justify-center transition focus:outline-none focus:ring-2 focus:ring-amber-600"
+                    >
+                      <X className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    {authRedirectError.code !== 'otp_disabled' && (
+                      <button
+                        type="button"
+                        onClick={handleRequestFreshLink}
+                        className="flex-1 min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#1B4332] hover:bg-[#2D6A4F] text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+                      >
+                        <Mail className="w-3.5 h-3.5" aria-hidden="true" />
+                        Request a fresh link
+                      </button>
+                    )}
+                    {authRedirectError.suggestPasswordFallback && (
+                      <button
+                        type="button"
+                        onClick={handleFallbackToPassword}
+                        className="flex-1 min-h-[44px] px-3.5 py-2.5 rounded-xl border border-amber-300 bg-white hover:bg-amber-100/50 text-[#1B4332] text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+                      >
+                        <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                        Sign in with Password
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Sign-In Method Toggle: Magic Link vs Password */}
               <div
                 role="tablist"
@@ -2203,7 +2399,7 @@ export default function App() {
                   aria-selected={authMethod === 'magic'}
                   onClick={() => {
                     setAuthMethod('magic');
-                    setAuthError('');
+                    setAuthError(null);
                     setPasswordInput('');
                     setConfirmPasswordInput('');
                   }}
@@ -2222,7 +2418,7 @@ export default function App() {
                   onClick={() => {
                     setAuthMethod('password');
                     setPasswordView('signin');
-                    setAuthError('');
+                    setAuthError(null);
                   }}
                   className={`min-h-[40px] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
                     authMethod === 'password'
@@ -2242,6 +2438,7 @@ export default function App() {
                   Email Address
                 </label>
                 <input
+                  ref={loginEmailInputRef}
                   id="login-email"
                   type="email"
                   required
@@ -2249,7 +2446,7 @@ export default function App() {
                   value={emailInput}
                   onChange={(e) => {
                     setEmailInput(e.target.value);
-                    if (authError) setAuthError('');
+                    if (authError) setAuthError(null);
                   }}
                   placeholder="you@example.com"
                   className="w-full min-h-[44px] px-4 py-3 rounded-xl border border-[#1B4332]/15 bg-[#FAF8F5] focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
@@ -2276,7 +2473,7 @@ export default function App() {
                         onClick={() => {
                           setPasswordView('forgot');
                           setPasswordInput('');
-                          setAuthError('');
+                          setAuthError(null);
                         }}
                         className="text-[11px] font-semibold text-[#C85A32] hover:underline"
                       >
@@ -2286,6 +2483,7 @@ export default function App() {
                   </div>
                   <div className="relative">
                     <input
+                      ref={loginPasswordInputRef}
                       id="login-password"
                       type={showPassword ? 'text' : 'password'}
                       required
@@ -2294,7 +2492,7 @@ export default function App() {
                       value={passwordInput}
                       onChange={(e) => {
                         setPasswordInput(e.target.value);
-                        if (authError) setAuthError('');
+                        if (authError) setAuthError(null);
                       }}
                       placeholder={passwordView === 'signup' ? 'At least 8 characters' : 'Enter your password'}
                       className="w-full min-h-[44px] pl-4 pr-11 py-3 rounded-xl border border-[#1B4332]/15 bg-[#FAF8F5] focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
@@ -2328,7 +2526,7 @@ export default function App() {
                     value={confirmPasswordInput}
                     onChange={(e) => {
                       setConfirmPasswordInput(e.target.value);
-                      if (authError) setAuthError('');
+                      if (authError) setAuthError(null);
                     }}
                     placeholder="Re-enter your password"
                     className="w-full min-h-[44px] px-4 py-3 rounded-xl border border-[#1B4332]/15 bg-[#FAF8F5] focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
@@ -2342,11 +2540,12 @@ export default function App() {
                 </p>
               )}
 
-              {authError && (
-                <p role="alert" className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
-                  {authError}
-                </p>
-              )}
+              <AuthErrorAlert
+                error={authError}
+                onSwitchToPassword={
+                  authMethod === 'password' && passwordView === 'signin' ? undefined : handleFallbackToPassword
+                }
+              />
 
               <button
                 type="submit"
@@ -2385,7 +2584,7 @@ export default function App() {
                         type="button"
                         onClick={() => {
                           setPasswordView('signup');
-                          setAuthError('');
+                          setAuthError(null);
                           setConfirmPasswordInput('');
                         }}
                         className="font-semibold text-[#C85A32] hover:underline"
@@ -2400,7 +2599,7 @@ export default function App() {
                         type="button"
                         onClick={() => {
                           setPasswordView('signin');
-                          setAuthError('');
+                          setAuthError(null);
                           setConfirmPasswordInput('');
                         }}
                         className="font-semibold text-[#C85A32] hover:underline"
