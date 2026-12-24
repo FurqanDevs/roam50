@@ -28,6 +28,9 @@ import {
   Cloud,
   CloudOff,
   RefreshCw,
+  Lock,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { US_STATES } from './data/statesData';
 import { NATIONAL_PARKS } from './data/parksData';
@@ -377,10 +380,26 @@ export default function App() {
   });
 
   const [emailInput, setEmailInput] = useState('');
-  const [magicLinkSentTo, setMagicLinkSentTo] = useState('');
-  const [magicLinkSending, setMagicLinkSending] = useState(false);
-  const [magicLinkError, setMagicLinkError] = useState('');
+  const [authMethod, setAuthMethod] = useState('magic'); // 'magic' | 'password'
+  const [passwordView, setPasswordView] = useState('signin'); // 'signin' | 'signup' | 'forgot'
+  const [passwordInput, setPasswordInput] = useState('');
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [authNotice, setAuthNotice] = useState(null); // { kind: 'magic' | 'signup' | 'reset', email: string }
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [authError, setAuthError] = useState('');
   const [resendCooldown, setResendCooldown] = useState(0);
+  const [passwordRecoveryMode, setPasswordRecoveryMode] = useState(false);
+  const [recoveryPassword, setRecoveryPassword] = useState('');
+  const [recoveryConfirm, setRecoveryConfirm] = useState('');
+  const [recoverySaving, setRecoverySaving] = useState(false);
+  const [recoveryError, setRecoveryError] = useState('');
+  const [profilePasswordOpen, setProfilePasswordOpen] = useState(false);
+  const [profileNewPassword, setProfileNewPassword] = useState('');
+  const [profileConfirmPassword, setProfileConfirmPassword] = useState('');
+  const [profileShowPassword, setProfileShowPassword] = useState(false);
+  const [profilePasswordSaving, setProfilePasswordSaving] = useState(false);
+  const [profilePasswordError, setProfilePasswordError] = useState('');
 
   const [cloudReady, setCloudReady] = useState(false);
   const [syncStatus, setSyncStatus] = useState('idle'); // 'idle' | 'syncing' | 'synced' | 'offline' | 'error'
@@ -536,8 +555,12 @@ export default function App() {
 
     let active = true;
 
-    const applySession = (session) => {
+    const applySession = (session, eventName = '') => {
       if (!active) return;
+      const hashHasRecovery = Boolean(window.location.hash && window.location.hash.includes('type=recovery'));
+      if (eventName === 'PASSWORD_RECOVERY' || (hashHasRecovery && session?.user?.id)) {
+        setPasswordRecoveryMode(true);
+      }
       if (session?.user?.id && session.user.email) {
         const cloudUser = {
           id: session.user.id,
@@ -549,12 +572,14 @@ export default function App() {
         } catch {
           // ignore
         }
-        // Clean hash tokens out of address bar after Magic Link sign-in
+        // Clean hash tokens out of address bar after Magic Link / recovery sign-in
         if (window.location.hash && window.location.hash.includes('access_token=')) {
           window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}`);
         }
-        setMagicLinkSentTo('');
-        setMagicLinkError('');
+        setAuthNotice(null);
+        setAuthError('');
+        setPasswordInput('');
+        setConfirmPasswordInput('');
         setUser((prev) =>
           prev?.mode === 'cloud' && prev.id === cloudUser.id && prev.email === cloudUser.email ? prev : cloudUser
         );
@@ -563,6 +588,7 @@ export default function App() {
         setCloudReady(false);
         setSyncStatus('idle');
         setCloudExplorers([]);
+        setPasswordRecoveryMode(false);
         setUser((prev) => (prev?.mode === 'demo' ? prev : null));
       }
       setAuthLoading(false);
@@ -575,8 +601,8 @@ export default function App() {
         if (active) setAuthLoading(false);
       });
 
-    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
-      applySession(session);
+    const { data: authListener } = supabase.auth.onAuthStateChange((eventName, session) => {
+      applySession(session, eventName);
     });
 
     return () => {
@@ -936,28 +962,33 @@ export default function App() {
     [refreshCloudExplorers]
   );
 
+  const completeLocalFallbackLogin = (email) => {
+    const u = { email, mode: 'demo' };
+    try {
+      localStorage.setItem(AUTH_USER_KEY, JSON.stringify(u));
+    } catch {
+      // ignore
+    }
+    const loaded = loadAccountData(email);
+    lastSavedDataRef.current = loaded;
+    setUser(u);
+    setData(loaded);
+    setEmailInput('');
+    setPasswordInput('');
+    setConfirmPasswordInput('');
+  };
+
   const sendMagicLink = async (emailRaw) => {
     const email = normalizeEmail(emailRaw);
     if (!email) return;
 
     if (!isSupabaseConfigured || !supabase) {
-      // Fallback when env vars aren't configured locally
-      const u = { email, mode: 'demo' };
-      try {
-        localStorage.setItem(AUTH_USER_KEY, JSON.stringify(u));
-      } catch {
-        // ignore
-      }
-      const loaded = loadAccountData(email);
-      lastSavedDataRef.current = loaded;
-      setUser(u);
-      setData(loaded);
-      setEmailInput('');
+      completeLocalFallbackLogin(email);
       return;
     }
 
-    setMagicLinkSending(true);
-    setMagicLinkError('');
+    setAuthSubmitting(true);
+    setAuthError('');
     try {
       const { error } = await supabase.auth.signInWithOtp({
         email,
@@ -967,21 +998,235 @@ export default function App() {
         },
       });
       if (error) {
-        setMagicLinkError(error.message || 'Could not send magic link. Please try again.');
+        setAuthError(error.message || 'Could not send magic link. Please try again.');
         return;
       }
-      setMagicLinkSentTo(email);
+      setAuthNotice({ kind: 'magic', email });
       setResendCooldown(60);
     } catch {
-      setMagicLinkError('Network error while sending magic link. Please check your connection.');
+      setAuthError('Network error while sending magic link. Please check your connection.');
     } finally {
-      setMagicLinkSending(false);
+      setAuthSubmitting(false);
+    }
+  };
+
+  const sendPasswordReset = async (emailRaw) => {
+    const email = normalizeEmail(emailRaw);
+    if (!email) {
+      setAuthError('Enter your email address first so we know where to send the reset link.');
+      return;
+    }
+    if (!isSupabaseConfigured || !supabase) {
+      setAuthError('Password reset requires cloud sync to be configured.');
+      return;
+    }
+
+    setAuthSubmitting(true);
+    setAuthError('');
+    try {
+      const { error } = await supabase.auth.resetPasswordForEmail(email, {
+        redirectTo: window.location.origin,
+      });
+      if (error) {
+        setAuthError(error.message || 'Could not send password reset email. Please try again.');
+        return;
+      }
+      setAuthNotice({ kind: 'reset', email });
+      setResendCooldown(60);
+    } catch {
+      setAuthError('Network error while sending reset email. Please check your connection.');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const resendSignupConfirmation = async (emailRaw) => {
+    const email = normalizeEmail(emailRaw);
+    if (!email || !isSupabaseConfigured || !supabase) return;
+
+    setAuthSubmitting(true);
+    setAuthError('');
+    try {
+      const { error } = await supabase.auth.resend({
+        type: 'signup',
+        email,
+        options: { emailRedirectTo: window.location.origin },
+      });
+      if (error) {
+        setAuthError(error.message || 'Could not resend confirmation email.');
+        return;
+      }
+      setResendCooldown(60);
+    } catch {
+      setAuthError('Network error while resending confirmation email.');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handlePasswordSubmit = async () => {
+    const email = normalizeEmail(emailInput);
+    if (!email) return;
+
+    if (passwordView === 'forgot') {
+      await sendPasswordReset(email);
+      return;
+    }
+
+    if (!isSupabaseConfigured || !supabase) {
+      completeLocalFallbackLogin(email);
+      return;
+    }
+
+    if (!passwordInput) {
+      setAuthError('Please enter your password.');
+      return;
+    }
+
+    if (passwordView === 'signup') {
+      if (passwordInput.length < 8) {
+        setAuthError('Password must be at least 8 characters long.');
+        return;
+      }
+      if (passwordInput !== confirmPasswordInput) {
+        setAuthError('Passwords do not match.');
+        return;
+      }
+      setAuthSubmitting(true);
+      setAuthError('');
+      try {
+        const { data: signUpData, error } = await supabase.auth.signUp({
+          email,
+          password: passwordInput,
+          options: {
+            emailRedirectTo: window.location.origin,
+          },
+        });
+        if (error) {
+          setAuthError(error.message || 'Could not create your account. Please try again.');
+          return;
+        }
+        setPasswordInput('');
+        setConfirmPasswordInput('');
+        // If email confirmation is disabled, Supabase returns an active session immediately
+        if (signUpData?.session) {
+          return;
+        }
+        // Supabase returns empty identities when an account already exists (anti-enumeration)
+        if (signUpData?.user && Array.isArray(signUpData.user.identities) && signUpData.user.identities.length === 0) {
+          setAuthError(
+            'An account with this email already exists. Try signing in with Password, using Forgot Password, or signing in with a Magic Link.'
+          );
+          setPasswordView('signin');
+          return;
+        }
+        setAuthNotice({ kind: 'signup', email });
+        setResendCooldown(60);
+      } catch {
+        setAuthError('Network error while creating your account. Please check your connection.');
+      } finally {
+        setAuthSubmitting(false);
+      }
+      return;
+    }
+
+    // Sign in with existing email + password
+    setAuthSubmitting(true);
+    setAuthError('');
+    try {
+      const { error } = await supabase.auth.signInWithPassword({
+        email,
+        password: passwordInput,
+      });
+      if (error) {
+        const msg = (error.message || '').toLowerCase();
+        if (msg.includes('invalid login credentials')) {
+          setAuthError(
+            'Invalid email or password. If you signed up with a Magic Link, sign in via Magic Link or use Forgot Password to set a password.'
+          );
+        } else if (msg.includes('email not confirmed')) {
+          setAuthError('Please confirm your email first using the link in your inbox, or sign in with a Magic Link.');
+        } else {
+          setAuthError(error.message || 'Could not sign in. Please try again.');
+        }
+        return;
+      }
+      setPasswordInput('');
+    } catch {
+      setAuthError('Network error while signing in. Please check your connection.');
+    } finally {
+      setAuthSubmitting(false);
     }
   };
 
   const handleLogin = (e) => {
     e.preventDefault();
-    sendMagicLink(emailInput);
+    if (authMethod === 'password') {
+      handlePasswordSubmit();
+    } else {
+      sendMagicLink(emailInput);
+    }
+  };
+
+  const handleCompletePasswordRecovery = async (e) => {
+    e.preventDefault();
+    if (!supabase) return;
+    if (recoveryPassword.length < 8) {
+      setRecoveryError('Password must be at least 8 characters long.');
+      return;
+    }
+    if (recoveryPassword !== recoveryConfirm) {
+      setRecoveryError('Passwords do not match.');
+      return;
+    }
+    setRecoverySaving(true);
+    setRecoveryError('');
+    try {
+      const { error } = await supabase.auth.updateUser({ password: recoveryPassword });
+      if (error) {
+        setRecoveryError(error.message || 'Could not update password. Please try again.');
+        return;
+      }
+      setRecoveryPassword('');
+      setRecoveryConfirm('');
+      setPasswordRecoveryMode(false);
+      showToast('Password updated! You can now sign in with email & password.');
+    } catch {
+      setRecoveryError('Network error while updating password. Please try again.');
+    } finally {
+      setRecoverySaving(false);
+    }
+  };
+
+  const handleProfilePasswordUpdate = async (e) => {
+    e.preventDefault();
+    if (!supabase || !isCloudMode) return;
+    if (profileNewPassword.length < 8) {
+      setProfilePasswordError('Password must be at least 8 characters long.');
+      return;
+    }
+    if (profileNewPassword !== profileConfirmPassword) {
+      setProfilePasswordError('Passwords do not match.');
+      return;
+    }
+    setProfilePasswordSaving(true);
+    setProfilePasswordError('');
+    try {
+      const { error } = await supabase.auth.updateUser({ password: profileNewPassword });
+      if (error) {
+        setProfilePasswordError(error.message || 'Could not save password. Please try again.');
+        return;
+      }
+      setProfileNewPassword('');
+      setProfileConfirmPassword('');
+      setProfileShowPassword(false);
+      setProfilePasswordOpen(false);
+      showToast('Password saved! You can now sign in with Password or Magic Link.');
+    } catch {
+      setProfilePasswordError('Network error while saving password. Please try again.');
+    } finally {
+      setProfilePasswordSaving(false);
+    }
   };
 
   const handleDemoLogin = () => {
@@ -1058,8 +1303,19 @@ export default function App() {
     setToast(null);
     setGeneratedBrief(null);
     setEmailInput('');
-    setMagicLinkSentTo('');
-    setMagicLinkError('');
+    setPasswordInput('');
+    setConfirmPasswordInput('');
+    setShowPassword(false);
+    setAuthNotice(null);
+    setAuthError('');
+    setPasswordRecoveryMode(false);
+    setRecoveryPassword('');
+    setRecoveryConfirm('');
+    setRecoveryError('');
+    setProfilePasswordOpen(false);
+    setProfileNewPassword('');
+    setProfileConfirmPassword('');
+    setProfilePasswordError('');
     setActiveTab('states');
   };
 
@@ -1664,8 +1920,149 @@ export default function App() {
     );
   }
 
-  // Auth Screen (Passwordless Email Magic Link + Optional Local Demo)
+  // Password Recovery Screen (shown when returning from a password reset email link)
+  if (passwordRecoveryMode && user) {
+    return (
+      <div className="min-h-screen bg-[#FAF8F5] flex items-center justify-center p-5 topo-bg">
+        <div className="w-full max-w-md bg-white rounded-3xl shadow-xl border border-[#1B4332]/10 overflow-hidden">
+          <div className="bg-[#1B4332] text-[#FAF8F5] p-8 relative overflow-hidden">
+            <Roam50Mark
+              size={128}
+              tone="stamp"
+              className="text-[#FAF8F5]/[0.07] absolute -right-5 -bottom-6 pointer-events-none rotate-12"
+            />
+            <div className="relative z-10">
+              <Roam50Logo
+                variant="horizontal"
+                tone="inverse"
+                size="lg"
+                showTagline
+                tagline="Reset Your Password"
+                as="h1"
+              />
+              <p className="text-sm text-[#FAF8F5]/85 mt-3.5">
+                Choose a new password for <strong className="text-white">{user.email}</strong>.
+              </p>
+            </div>
+          </div>
+
+          <form onSubmit={handleCompletePasswordRecovery} className="p-7 space-y-4">
+            <div>
+              <label
+                htmlFor="recovery-password"
+                className="block text-xs font-semibold uppercase tracking-wider text-[#1B4332]/75 mb-1.5"
+              >
+                New Password
+              </label>
+              <div className="relative">
+                <input
+                  id="recovery-password"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  value={recoveryPassword}
+                  onChange={(e) => {
+                    setRecoveryPassword(e.target.value);
+                    if (recoveryError) setRecoveryError('');
+                  }}
+                  placeholder="At least 8 characters"
+                  className="w-full min-h-[44px] pl-4 pr-11 py-3 rounded-xl border border-[#1B4332]/15 bg-[#FAF8F5] focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg text-[#1B4332]/70 hover:text-[#1B4332] flex items-center justify-center"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" aria-hidden="true" /> : <Eye className="w-4 h-4" aria-hidden="true" />}
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label
+                htmlFor="recovery-confirm"
+                className="block text-xs font-semibold uppercase tracking-wider text-[#1B4332]/75 mb-1.5"
+              >
+                Confirm New Password
+              </label>
+              <input
+                id="recovery-confirm"
+                type={showPassword ? 'text' : 'password'}
+                required
+                minLength={8}
+                autoComplete="new-password"
+                value={recoveryConfirm}
+                onChange={(e) => {
+                  setRecoveryConfirm(e.target.value);
+                  if (recoveryError) setRecoveryError('');
+                }}
+                placeholder="Re-enter your new password"
+                className="w-full min-h-[44px] px-4 py-3 rounded-xl border border-[#1B4332]/15 bg-[#FAF8F5] focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
+              />
+            </div>
+
+            {recoveryError && (
+              <p role="alert" className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
+                {recoveryError}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={recoverySaving}
+              className="w-full min-h-[44px] py-3.5 rounded-xl bg-[#1B4332] hover:bg-[#2D6A4F] disabled:opacity-60 text-white font-semibold flex items-center justify-center gap-2 transition"
+            >
+              <Lock className="w-4 h-4" aria-hidden="true" />
+              {recoverySaving ? 'Updating Password…' : 'Save New Password'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setPasswordRecoveryMode(false);
+                setRecoveryPassword('');
+                setRecoveryConfirm('');
+                setRecoveryError('');
+              }}
+              className="w-full min-h-[44px] py-3 rounded-xl border border-[#1B4332]/20 text-[#1B4332] text-sm font-semibold hover:bg-[#1B4332]/5 transition"
+            >
+              Continue to Passport
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  // Auth Screen (Email Magic Link + Email/Password + Optional Local Demo)
   if (!user) {
+    const noticeTitle =
+      authNotice?.kind === 'signup'
+        ? 'Confirm Your Email'
+        : authNotice?.kind === 'reset'
+        ? 'Password Reset Sent'
+        : 'Check Your Inbox';
+    const noticeLead =
+      authNotice?.kind === 'signup'
+        ? 'We sent a confirmation link to'
+        : authNotice?.kind === 'reset'
+        ? 'If an account exists for'
+        : 'We sent a one-tap magic sign-in link to';
+    const noticeDetail =
+      authNotice?.kind === 'signup'
+        ? 'Click the link in your inbox to activate your account, then sign in with your email and password.'
+        : authNotice?.kind === 'reset'
+        ? 'Open the reset link from your inbox to choose a new password. Don’t see it? Check Spam or Promotions.'
+        : 'Open the link on this device to sign in and sync your progress to the cloud. Don’t see it? Check Spam or Promotions.';
+    const noticeResendLabel =
+      authNotice?.kind === 'signup'
+        ? 'Resend Confirmation Email'
+        : authNotice?.kind === 'reset'
+        ? 'Resend Reset Link'
+        : 'Resend Magic Link';
+
     return (
       <div className="min-h-screen bg-[#FAF8F5] flex items-center justify-center p-5 topo-bg">
         <div className="w-full max-w-md bg-white rounded-3xl shadow-xl border border-[#1B4332]/10 overflow-hidden">
@@ -1690,55 +2087,107 @@ export default function App() {
             </div>
           </div>
 
-          {magicLinkSentTo ? (
+          {authNotice ? (
             <div className="p-7 space-y-5">
               <div className="rounded-2xl bg-[#1B4332]/[0.06] border border-[#1B4332]/15 p-5 text-center space-y-2.5">
                 <div className="w-12 h-12 rounded-2xl bg-[#1B4332] text-[#D4A373] flex items-center justify-center mx-auto">
                   <MailCheck className="w-6 h-6" aria-hidden="true" />
                 </div>
-                <h2 className="font-serif text-2xl font-bold text-[#1B4332]">Check Your Inbox</h2>
+                <h2 className="font-serif text-2xl font-bold text-[#1B4332]">{noticeTitle}</h2>
                 <p className="text-sm text-[#1F2933]/80">
-                  We sent a one-tap magic sign-in link to{' '}
-                  <strong className="text-[#1B4332] break-all">{magicLinkSentTo}</strong>.
+                  {noticeLead}{' '}
+                  <strong className="text-[#1B4332] break-all">{authNotice.email}</strong>
+                  {authNotice.kind === 'reset' ? ', we sent a password reset link.' : '.'}
                 </p>
-                <p className="text-xs text-[#1F2933]/70">
-                  Open the link on this device to sign in and sync your progress to the cloud. Don’t see it? Check Spam or Promotions.
-                </p>
+                <p className="text-xs text-[#1F2933]/70">{noticeDetail}</p>
               </div>
 
-              {magicLinkError && (
+              {authError && (
                 <p role="alert" className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
-                  {magicLinkError}
+                  {authError}
                 </p>
               )}
 
               <div className="space-y-2.5">
                 <button
                   type="button"
-                  disabled={magicLinkSending || resendCooldown > 0}
-                  onClick={() => sendMagicLink(magicLinkSentTo)}
+                  disabled={authSubmitting || resendCooldown > 0}
+                  onClick={() => {
+                    if (authNotice.kind === 'signup') resendSignupConfirmation(authNotice.email);
+                    else if (authNotice.kind === 'reset') sendPasswordReset(authNotice.email);
+                    else sendMagicLink(authNotice.email);
+                  }}
                   className="w-full min-h-[44px] py-3 rounded-xl bg-[#1B4332] hover:bg-[#2D6A4F] disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-semibold transition"
                 >
-                  {magicLinkSending
-                    ? 'Sending Magic Link…'
+                  {authSubmitting
+                    ? 'Sending…'
                     : resendCooldown > 0
-                    ? `Resend Magic Link (${resendCooldown}s)`
-                    : 'Resend Magic Link'}
+                    ? `${noticeResendLabel} (${resendCooldown}s)`
+                    : noticeResendLabel}
                 </button>
                 <button
                   type="button"
                   onClick={() => {
-                    setMagicLinkSentTo('');
-                    setMagicLinkError('');
+                    setAuthNotice(null);
+                    setAuthError('');
+                    if (authNotice.kind === 'signup' || authNotice.kind === 'reset') {
+                      setAuthMethod('password');
+                      setPasswordView('signin');
+                    }
                   }}
                   className="w-full min-h-[44px] py-3 rounded-xl border border-[#1B4332]/20 text-[#1B4332] text-sm font-semibold hover:bg-[#1B4332]/5 transition"
                 >
-                  Use a Different Email
+                  {authNotice.kind === 'signup' || authNotice.kind === 'reset'
+                    ? 'Back to Sign In'
+                    : 'Use a Different Email'}
                 </button>
               </div>
             </div>
           ) : (
             <form onSubmit={handleLogin} className="p-7 space-y-4">
+              {/* Sign-In Method Toggle: Magic Link vs Password */}
+              <div
+                role="tablist"
+                aria-label="Sign-in method"
+                className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-[#FAF8F5] border border-[#1B4332]/10"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={authMethod === 'magic'}
+                  onClick={() => {
+                    setAuthMethod('magic');
+                    setAuthError('');
+                    setPasswordInput('');
+                    setConfirmPasswordInput('');
+                  }}
+                  className={`min-h-[40px] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+                    authMethod === 'magic'
+                      ? 'bg-[#1B4332] text-white shadow-sm'
+                      : 'text-[#1B4332]/75 hover:text-[#1B4332]'
+                  }`}
+                >
+                  <Mail className="w-3.5 h-3.5" aria-hidden="true" /> Magic Link
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={authMethod === 'password'}
+                  onClick={() => {
+                    setAuthMethod('password');
+                    setPasswordView('signin');
+                    setAuthError('');
+                  }}
+                  className={`min-h-[40px] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+                    authMethod === 'password'
+                      ? 'bg-[#1B4332] text-white shadow-sm'
+                      : 'text-[#1B4332]/75 hover:text-[#1B4332]'
+                  }`}
+                >
+                  <Lock className="w-3.5 h-3.5" aria-hidden="true" /> Password
+                </button>
+              </div>
+
               <div>
                 <label
                   htmlFor="login-email"
@@ -1754,30 +2203,168 @@ export default function App() {
                   value={emailInput}
                   onChange={(e) => {
                     setEmailInput(e.target.value);
-                    if (magicLinkError) setMagicLinkError('');
+                    if (authError) setAuthError('');
                   }}
                   placeholder="you@example.com"
                   className="w-full min-h-[44px] px-4 py-3 rounded-xl border border-[#1B4332]/15 bg-[#FAF8F5] focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
                 />
-                <p className="text-[11px] text-[#1F2933]/70 mt-1.5">
-                  No password to remember — we’ll email you a magic link to sign in and sync your passport across devices.
-                </p>
+                {authMethod === 'magic' && (
+                  <p className="text-[11px] text-[#1F2933]/70 mt-1.5">
+                    No password to remember — we’ll email you a one-tap link to sign in and sync your passport across devices.
+                  </p>
+                )}
               </div>
 
-              {magicLinkError && (
+              {authMethod === 'password' && passwordView !== 'forgot' && (
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label
+                      htmlFor="login-password"
+                      className="block text-xs font-semibold uppercase tracking-wider text-[#1B4332]/75"
+                    >
+                      Password
+                    </label>
+                    {passwordView === 'signin' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPasswordView('forgot');
+                          setPasswordInput('');
+                          setAuthError('');
+                        }}
+                        className="text-[11px] font-semibold text-[#C85A32] hover:underline"
+                      >
+                        Forgot password?
+                      </button>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <input
+                      id="login-password"
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      minLength={passwordView === 'signup' ? 8 : undefined}
+                      autoComplete={passwordView === 'signup' ? 'new-password' : 'current-password'}
+                      value={passwordInput}
+                      onChange={(e) => {
+                        setPasswordInput(e.target.value);
+                        if (authError) setAuthError('');
+                      }}
+                      placeholder={passwordView === 'signup' ? 'At least 8 characters' : 'Enter your password'}
+                      className="w-full min-h-[44px] pl-4 pr-11 py-3 rounded-xl border border-[#1B4332]/15 bg-[#FAF8F5] focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg text-[#1B4332]/70 hover:text-[#1B4332] flex items-center justify-center"
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" aria-hidden="true" /> : <Eye className="w-4 h-4" aria-hidden="true" />}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {authMethod === 'password' && passwordView === 'signup' && (
+                <div>
+                  <label
+                    htmlFor="login-confirm-password"
+                    className="block text-xs font-semibold uppercase tracking-wider text-[#1B4332]/75 mb-1.5"
+                  >
+                    Confirm Password
+                  </label>
+                  <input
+                    id="login-confirm-password"
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    minLength={8}
+                    autoComplete="new-password"
+                    value={confirmPasswordInput}
+                    onChange={(e) => {
+                      setConfirmPasswordInput(e.target.value);
+                      if (authError) setAuthError('');
+                    }}
+                    placeholder="Re-enter your password"
+                    className="w-full min-h-[44px] px-4 py-3 rounded-xl border border-[#1B4332]/15 bg-[#FAF8F5] focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
+                  />
+                </div>
+              )}
+
+              {authMethod === 'password' && passwordView === 'forgot' && (
+                <p className="text-[11px] text-[#1F2933]/75 bg-[#FAF8F5] border border-[#1B4332]/10 rounded-xl px-3.5 py-2.5">
+                  Enter your account email above and we’ll send a secure link to set or reset your password.
+                </p>
+              )}
+
+              {authError && (
                 <p role="alert" className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
-                  {magicLinkError}
+                  {authError}
                 </p>
               )}
 
               <button
                 type="submit"
-                disabled={magicLinkSending}
+                disabled={authSubmitting}
                 className="w-full min-h-[44px] py-3.5 rounded-xl bg-[#1B4332] hover:bg-[#2D6A4F] disabled:opacity-60 text-white font-semibold flex items-center justify-center gap-2 transition"
               >
-                <Mail className="w-4 h-4" aria-hidden="true" />
-                {magicLinkSending ? 'Sending Magic Link…' : 'Send Magic Link'}
+                {authMethod === 'magic' ? (
+                  <>
+                    <Mail className="w-4 h-4" aria-hidden="true" />
+                    {authSubmitting ? 'Sending Magic Link…' : 'Send Magic Link'}
+                  </>
+                ) : passwordView === 'signup' ? (
+                  <>
+                    <Lock className="w-4 h-4" aria-hidden="true" />
+                    {authSubmitting ? 'Creating Account…' : 'Create Account'}
+                  </>
+                ) : passwordView === 'forgot' ? (
+                  <>
+                    <Mail className="w-4 h-4" aria-hidden="true" />
+                    {authSubmitting ? 'Sending Reset Link…' : 'Send Password Reset Link'}
+                  </>
+                ) : (
+                  <>
+                    <Lock className="w-4 h-4" aria-hidden="true" />
+                    {authSubmitting ? 'Signing In…' : 'Sign In with Password'}
+                  </>
+                )}
               </button>
+
+              {authMethod === 'password' && (
+                <div className="text-center text-xs text-[#1F2933]/75 pt-0.5">
+                  {passwordView === 'signin' ? (
+                    <>
+                      New to Roam50?{' '}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPasswordView('signup');
+                          setAuthError('');
+                          setConfirmPasswordInput('');
+                        }}
+                        className="font-semibold text-[#C85A32] hover:underline"
+                      >
+                        Create an account
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      Already have a password?{' '}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPasswordView('signin');
+                          setAuthError('');
+                          setConfirmPasswordInput('');
+                        }}
+                        className="font-semibold text-[#C85A32] hover:underline"
+                      >
+                        Back to Sign In
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
 
               <button
                 type="button"
@@ -2615,6 +3202,114 @@ export default function App() {
                   className="w-4 h-4 accent-[#1B4332] shrink-0"
                 />
               </label>
+
+              {isCloudMode && (
+                <div className="p-4 rounded-2xl bg-[#FAF8F5] border border-[#1B4332]/10 space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-bold text-[#1B4332] flex items-center gap-1.5">
+                        <Lock className="w-3.5 h-3.5 text-[#C85A32]" aria-hidden="true" /> Password Sign-In
+                      </div>
+                      <div className="text-[11px] text-[#1F2933]/75">
+                        Add or change a password so you can sign in with email & password anytime (Magic Link still works too).
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfilePasswordOpen((open) => !open);
+                        setProfilePasswordError('');
+                        setProfileNewPassword('');
+                        setProfileConfirmPassword('');
+                      }}
+                      className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white border border-[#1B4332]/15 text-xs font-semibold text-[#1B4332] hover:border-[#1B4332]/35 shrink-0 transition"
+                    >
+                      {profilePasswordOpen ? 'Cancel' : 'Set / Change'}
+                    </button>
+                  </div>
+
+                  {profilePasswordOpen && (
+                    <form onSubmit={handleProfilePasswordUpdate} className="space-y-3 pt-2 border-t border-[#1B4332]/10">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label
+                            htmlFor="profile-new-password"
+                            className="block text-[11px] font-semibold uppercase text-[#1B4332]/75 mb-1"
+                          >
+                            New Password
+                          </label>
+                          <div className="relative">
+                            <input
+                              id="profile-new-password"
+                              type={profileShowPassword ? 'text' : 'password'}
+                              required
+                              minLength={8}
+                              autoComplete="new-password"
+                              value={profileNewPassword}
+                              onChange={(e) => {
+                                setProfileNewPassword(e.target.value);
+                                if (profilePasswordError) setProfilePasswordError('');
+                              }}
+                              placeholder="At least 8 characters"
+                              className="w-full min-h-[42px] pl-3 pr-10 py-2 rounded-xl bg-white border border-[#1B4332]/15 text-sm focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setProfileShowPassword((v) => !v)}
+                              aria-label={profileShowPassword ? 'Hide password' : 'Show password'}
+                              className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg text-[#1B4332]/70 hover:text-[#1B4332] flex items-center justify-center"
+                            >
+                              {profileShowPassword ? (
+                                <EyeOff className="w-4 h-4" aria-hidden="true" />
+                              ) : (
+                                <Eye className="w-4 h-4" aria-hidden="true" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="profile-confirm-password"
+                            className="block text-[11px] font-semibold uppercase text-[#1B4332]/75 mb-1"
+                          >
+                            Confirm Password
+                          </label>
+                          <input
+                            id="profile-confirm-password"
+                            type={profileShowPassword ? 'text' : 'password'}
+                            required
+                            minLength={8}
+                            autoComplete="new-password"
+                            value={profileConfirmPassword}
+                            onChange={(e) => {
+                              setProfileConfirmPassword(e.target.value);
+                              if (profilePasswordError) setProfilePasswordError('');
+                            }}
+                            placeholder="Re-enter password"
+                            className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-white border border-[#1B4332]/15 text-sm focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
+                          />
+                        </div>
+                      </div>
+
+                      {profilePasswordError && (
+                        <p role="alert" className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+                          {profilePasswordError}
+                        </p>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={profilePasswordSaving}
+                        className="min-h-[40px] px-4 py-2 rounded-xl bg-[#1B4332] hover:bg-[#2D6A4F] disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-1.5 transition"
+                      >
+                        <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                        {profilePasswordSaving ? 'Saving Password…' : 'Save Password'}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              )}
+
               <div className="flex flex-wrap gap-3 pt-2">
                 <button
                   type="button"
