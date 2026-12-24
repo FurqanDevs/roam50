@@ -24,6 +24,11 @@ import {
   CheckSquare,
   ChevronRight,
   Trash2,
+  Mail,
+  MailCheck,
+  Cloud,
+  CloudOff,
+  RefreshCw,
 } from 'lucide-react';
 import { US_STATES } from './data/statesData';
 import { NATIONAL_PARKS } from './data/parksData';
@@ -36,6 +41,15 @@ import {
   normalizeAirport,
   sanitizeExplorerProfile,
 } from './data/communityData';
+import {
+  supabase,
+  isSupabaseConfigured,
+  loadOrCreateCloudAccount,
+  syncCloudAccount,
+  fetchPublicExplorers,
+  setCloudFollow,
+  subscribeToExplorersRealtime,
+} from './lib/supabase';
 import BulkSelectToolbar from './components/BulkSelectToolbar';
 import { useDialogModal } from './hooks/useDialogModal';
 
@@ -46,6 +60,7 @@ const LEGACY_STORAGE_KEY = 'roam50_user_data_v1';
 const LEGACY_MIGRATED_KEY = 'roam50_legacy_migrated_v1';
 const DIRECTORY_KEY = 'roam50_accounts_directory_v1';
 const AUTH_USER_KEY = 'roam50_auth_user';
+const PENDING_FOLLOW_KEY = 'roam50_pending_follow_handle';
 
 const EMPTY_ARRAY = [];
 const EMPTY_OBJECT = {};
@@ -345,12 +360,16 @@ function ProgressRing({ value, total, color = '#C85A32', size = 28 }) {
 }
 
 export default function App() {
+  const [authLoading, setAuthLoading] = useState(isSupabaseConfigured);
   const [user, setUser] = useState(() => {
     try {
       const saved = localStorage.getItem(AUTH_USER_KEY);
       if (!saved) return null;
       const parsed = JSON.parse(saved);
       if (!parsed?.email) return null;
+      // When Supabase is configured, only restore local demo sessions synchronously;
+      // real cloud sessions are restored via supabase.auth.getSession().
+      if (isSupabaseConfigured && parsed.mode !== 'demo') return null;
       return { ...parsed, email: normalizeEmail(parsed.email) };
     } catch {
       return null;
@@ -358,7 +377,18 @@ export default function App() {
   });
 
   const [emailInput, setEmailInput] = useState('');
-  const [passwordInput, setPasswordInput] = useState('');
+  const [magicLinkSentTo, setMagicLinkSentTo] = useState('');
+  const [magicLinkSending, setMagicLinkSending] = useState(false);
+  const [magicLinkError, setMagicLinkError] = useState('');
+  const [resendCooldown, setResendCooldown] = useState(0);
+
+  const [cloudReady, setCloudReady] = useState(false);
+  const [syncStatus, setSyncStatus] = useState('idle'); // 'idle' | 'syncing' | 'synced' | 'offline' | 'error'
+  const [handleError, setHandleError] = useState('');
+  const [cloudAvatarColor, setCloudAvatarColor] = useState('#C85A32');
+  const [cloudExplorers, setCloudExplorers] = useState([]);
+  const [explorersLoading, setExplorersLoading] = useState(false);
+
   const [activeTab, setActiveTab] = useState('states');
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
 
@@ -386,11 +416,16 @@ export default function App() {
   const [optPoints, setOptPoints] = useState(['Chase UR', 'Delta SkyMiles', 'Marriott Bonvoy']);
   const [generatedBrief, setGeneratedBrief] = useState(null);
 
-  // Live ref for stable callbacks without re-creating handlers on every data edit
+  // Live refs for stable callbacks without re-creating handlers on every data edit
   const dataRef = useRef(data);
   dataRef.current = data;
+  const userRef = useRef(user);
+  userRef.current = user;
   const userEmailRef = useRef(user?.email || null);
   userEmailRef.current = user?.email || null;
+  const confirmedHandleRef = useRef('');
+  const lastSyncedCloudDataRef = useRef(null);
+  const loadedCloudUserIdRef = useRef(null);
 
   const lastSavedDataRef = useRef(data);
   const lastSavedDirRef = useRef(directoryAccounts);
@@ -400,6 +435,32 @@ export default function App() {
   const stateCloseRef = useRef(null);
   const moreDialogRef = useRef(null);
   const moreMenuCloseRef = useRef(null);
+
+  const isCloudMode = user?.mode === 'cloud' && Boolean(user?.id) && isSupabaseConfigured;
+
+  // Capture optional ?follow=@handle invite link across sign-in redirects
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const followParam = params.get('follow');
+      if (followParam && followParam.trim()) {
+        sessionStorage.setItem(PENDING_FOLLOW_KEY, normalizeHandle(followParam, 'explorer'));
+        params.delete('follow');
+        const nextSearch = params.toString();
+        const cleanUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+        window.history.replaceState({}, '', cleanUrl);
+      }
+    } catch {
+      // ignore URL/sessionStorage errors
+    }
+  }, []);
+
+  // Magic Link resend cooldown countdown
+  useEffect(() => {
+    if (resendCooldown <= 0) return undefined;
+    const id = setTimeout(() => setResendCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => clearTimeout(id);
+  }, [resendCooldown]);
 
   // Single-pass derivations for States, Parks, Cities
   const { visitedStateCodes, nextStateCodes, remainingStatesCount } = useMemo(() => {
@@ -442,21 +503,231 @@ export default function App() {
       ? normalizeHandle(data.profile.handle, displayName)
       : defaultHandleFromEmail(email);
     return {
-      id: `acct_${email}`,
+      id: isCloudMode ? user.id : `acct_${email}`,
       name: displayName,
       handle,
       homeAirport: normalizeAirport(data.profile?.homeAirport, ''),
       isPublic: data.profile?.isPublic !== false,
-      avatarColor: '#C85A32',
+      avatarColor: isCloudMode ? cloudAvatarColor : '#C85A32',
       isCurrentUser: true,
-      isLocalAccount: true,
+      isLocalAccount: !isCloudMode,
+      isCloudAccount: isCloudMode,
       visitedStates: visitedStateCodes,
       visitedParks: visitedParkIds,
       visitedCities: visitedCityIds,
     };
-  }, [user?.email, data.profile, visitedStateCodes, visitedParkIds, visitedCityIds]);
+  }, [user?.id, user?.email, isCloudMode, cloudAvatarColor, data.profile, visitedStateCodes, visitedParkIds, visitedCityIds]);
 
-  // Debounced per-account persistence with pagehide flush (skips redundant mount/login write)
+  const showToast = useCallback((message, withUndo = false) => {
+    setToast({ message, withUndo });
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null);
+      setUndoPatch(null);
+    }, withUndo ? 7000 : 5000);
+  }, []);
+
+  // Supabase Auth session restore & listener (handles Magic Link return seamlessly)
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) {
+      setAuthLoading(false);
+      return undefined;
+    }
+
+    let active = true;
+
+    const applySession = (session) => {
+      if (!active) return;
+      if (session?.user?.id && session.user.email) {
+        const cloudUser = {
+          id: session.user.id,
+          email: normalizeEmail(session.user.email),
+          mode: 'cloud',
+        };
+        try {
+          localStorage.removeItem(AUTH_USER_KEY);
+        } catch {
+          // ignore
+        }
+        // Clean hash tokens out of address bar after Magic Link sign-in
+        if (window.location.hash && window.location.hash.includes('access_token=')) {
+          window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}`);
+        }
+        setMagicLinkSentTo('');
+        setMagicLinkError('');
+        setUser((prev) =>
+          prev?.mode === 'cloud' && prev.id === cloudUser.id && prev.email === cloudUser.email ? prev : cloudUser
+        );
+      } else {
+        loadedCloudUserIdRef.current = null;
+        setCloudReady(false);
+        setSyncStatus('idle');
+        setCloudExplorers([]);
+        setUser((prev) => (prev?.mode === 'demo' ? prev : null));
+      }
+      setAuthLoading(false);
+    };
+
+    supabase.auth
+      .getSession()
+      .then(({ data: sessionData }) => applySession(sessionData?.session || null))
+      .catch(() => {
+        if (active) setAuthLoading(false);
+      });
+
+    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
+      applySession(session);
+    });
+
+    return () => {
+      active = false;
+      authListener?.subscription?.unsubscribe();
+    };
+  }, []);
+
+  // Refresh public explorers from Supabase
+  const refreshCloudExplorers = useCallback(async (silent = false) => {
+    if (!isSupabaseConfigured || !supabase || userRef.current?.mode !== 'cloud') return;
+    setExplorersLoading(true);
+    try {
+      const rows = await fetchPublicExplorers();
+      setCloudExplorers(rows);
+    } catch {
+      if (!silent) {
+        showToast('Could not refresh live explorers — check your connection.');
+      }
+    } finally {
+      setExplorersLoading(false);
+    }
+  }, [showToast]);
+
+  // Hydrate cloud account & auto-migrate local progress on first cloud sign-in
+  useEffect(() => {
+    if (!isCloudMode || !user?.id || !user?.email) return undefined;
+    if (loadedCloudUserIdRef.current === user.id) return undefined;
+
+    let cancelled = false;
+    loadedCloudUserIdRef.current = user.id;
+    setCloudReady(false);
+    setSyncStatus('syncing');
+    setHandleError('');
+
+    // Show cached local data immediately while cloud loads
+    const cachedLocal = loadAccountData(user.email);
+    lastSavedDataRef.current = cachedLocal;
+    setData(cachedLocal);
+
+    loadOrCreateCloudAccount({
+      userId: user.id,
+      email: user.email,
+      defaultName: defaultNameFromEmail(user.email),
+      defaultHandle: defaultHandleFromEmail(user.email),
+      localFallbackData: cachedLocal,
+      sanitizeAccountData,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        const hydrated = res.data || DEFAULT_DATA;
+        confirmedHandleRef.current = res.confirmedHandle || hydrated.profile?.handle || '';
+        setCloudAvatarColor(res.avatarColor || '#C85A32');
+        lastSyncedCloudDataRef.current = hydrated;
+        lastSavedDataRef.current = hydrated;
+        setData(hydrated);
+        try {
+          localStorage.setItem(accountStorageKey(user.email), JSON.stringify(hydrated));
+        } catch {
+          // ignore
+        }
+        setCloudReady(true);
+        setSyncStatus('synced');
+        if (res.migratedFromLocal) {
+          showToast('Synced your existing local progress to your Roam50 cloud account!');
+        } else if (res.handleAdjusted) {
+          showToast(`Cloud account ready! Assigned handle ${res.confirmedHandle} (customizable in Profile).`);
+        }
+        refreshCloudExplorers(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        loadedCloudUserIdRef.current = null;
+        setSyncStatus('offline');
+        showToast('Using cached progress offline — cloud sync will retry when reconnected.');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isCloudMode, user?.id, user?.email, showToast, refreshCloudExplorers]);
+
+  // Subscribe to Realtime updates on public.explorers while signed in to Cloud
+  useEffect(() => {
+    if (!isCloudMode || !cloudReady) return undefined;
+
+    const unsubscribe = subscribeToExplorersRealtime(
+      (updatedExplorer) => {
+        setCloudExplorers((prev) => {
+          const idx = prev.findIndex((ex) => ex.id === updatedExplorer.id);
+          if (idx === -1) return [updatedExplorer, ...prev];
+          const next = [...prev];
+          next[idx] = updatedExplorer;
+          return next;
+        });
+      },
+      (removedId) => {
+        setCloudExplorers((prev) => prev.filter((ex) => ex.id !== removedId));
+      }
+    );
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        refreshCloudExplorers(true);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      unsubscribe();
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [isCloudMode, cloudReady, refreshCloudExplorers]);
+
+  // Process pending ?follow=@handle invite link once cloud explorers are loaded
+  useEffect(() => {
+    if (!isCloudMode || !cloudReady || cloudExplorers.length === 0) return;
+    let targetHandle = '';
+    try {
+      targetHandle = sessionStorage.getItem(PENDING_FOLLOW_KEY) || '';
+    } catch {
+      return;
+    }
+    if (!targetHandle) return;
+
+    const match = cloudExplorers.find(
+      (ex) => ex.id !== user.id && ex.handle.toLowerCase() === targetHandle.toLowerCase()
+    );
+    if (!match) return;
+
+    try {
+      sessionStorage.removeItem(PENDING_FOLLOW_KEY);
+    } catch {
+      // ignore
+    }
+
+    setActiveTab('leaderboard');
+    const alreadyFollowing = (dataRef.current.followingIds || EMPTY_ARRAY).includes(match.id);
+    if (!alreadyFollowing) {
+      setData((prev) => ({
+        ...prev,
+        followingIds: [...new Set([...(prev.followingIds || EMPTY_ARRAY), match.id])],
+      }));
+      setCloudFollow(user.id, match.id, true);
+      showToast(`Now following ${match.name} (${match.handle}) on your Field Board!`);
+    } else {
+      showToast(`Viewing ${match.name} (${match.handle}) on your Field Board.`);
+    }
+  }, [isCloudMode, cloudReady, cloudExplorers, user?.id, showToast]);
+
+  // Debounced per-account local cache persistence with pagehide flush
   useEffect(() => {
     if (!user?.email) return undefined;
     if (lastSavedDataRef.current === data) return undefined;
@@ -487,9 +758,70 @@ export default function App() {
     };
   }, [data, user?.email]);
 
-  // Sync current account snapshot into in-memory directory only when changed
+  // Debounced Cloud sync to Supabase (skips initial hydrated snapshot)
   useEffect(() => {
-    if (!user?.email) return;
+    if (!isCloudMode || !cloudReady || !user?.id) return undefined;
+    if (lastSyncedCloudDataRef.current === data) return undefined;
+
+    let cancelled = false;
+    setSyncStatus('syncing');
+
+    const timer = setTimeout(async () => {
+      const res = await syncCloudAccount({
+        userId: user.id,
+        accountData: data,
+        displayName: currentUserProfile.name,
+        handle: currentUserProfile.handle,
+        fallbackHandle: confirmedHandleRef.current,
+        homeAirport: currentUserProfile.homeAirport,
+        avatarColor: cloudAvatarColor,
+      });
+
+      if (cancelled) return;
+
+      if (res.ok) {
+        confirmedHandleRef.current = res.confirmedHandle || currentUserProfile.handle;
+        lastSyncedCloudDataRef.current = data;
+        setHandleError('');
+        setSyncStatus('synced');
+        // Keep local cloudExplorers cache aligned immediately
+        setCloudExplorers((prev) => {
+          const filtered = prev.filter((ex) => ex.id !== user.id);
+          if (!currentUserProfile.isPublic) return filtered;
+          return [
+            {
+              ...currentUserProfile,
+              handle: confirmedHandleRef.current,
+              isCurrentUser: false,
+            },
+            ...filtered,
+          ];
+        });
+      } else if (res.code === 'HANDLE_TAKEN') {
+        lastSyncedCloudDataRef.current = data;
+        setHandleError(`${res.handle} is already taken — choose another handle.`);
+        setSyncStatus('synced');
+      } else {
+        setSyncStatus('offline');
+      }
+    }, 600);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    isCloudMode,
+    cloudReady,
+    user?.id,
+    data,
+    currentUserProfile,
+    cloudAvatarColor,
+  ]);
+
+  // Sync current account snapshot into local in-memory directory in Demo/Local mode only
+  useEffect(() => {
+    if (!user?.email || isCloudMode) return;
     const entry = {
       id: currentUserProfile.id,
       name: currentUserProfile.name,
@@ -508,6 +840,7 @@ export default function App() {
     });
   }, [
     user?.email,
+    isCloudMode,
     currentUserProfile.id,
     currentUserProfile.name,
     currentUserProfile.handle,
@@ -518,7 +851,7 @@ export default function App() {
     currentUserProfile.visitedCities,
   ]);
 
-  // Debounced directory persistence (skips mount double-write)
+  // Debounced local directory persistence
   useEffect(() => {
     if (lastSavedDirRef.current === directoryAccounts) return undefined;
     const timer = setTimeout(() => {
@@ -588,40 +921,67 @@ export default function App() {
     };
   }, []);
 
-  const showToast = useCallback((message, withUndo = false) => {
-    setToast({ message, withUndo });
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => {
-      setToast(null);
-      setUndoPatch(null);
-    }, withUndo ? 7000 : 5000);
-  }, []);
+  const navigateToTab = useCallback(
+    (tabId) => {
+      setActiveTab(tabId);
+      setMoreMenuOpen(false);
+      setStateMultiSelect(false);
+      setSelectedStateCodes(new Set());
+      setParkMultiSelect(false);
+      setSelectedParkIds(new Set());
+      if (tabId === 'leaderboard' && userRef.current?.mode === 'cloud') {
+        refreshCloudExplorers(true);
+      }
+    },
+    [refreshCloudExplorers]
+  );
 
-  const navigateToTab = useCallback((tabId) => {
-    setActiveTab(tabId);
-    setMoreMenuOpen(false);
-    setStateMultiSelect(false);
-    setSelectedStateCodes(new Set());
-    setParkMultiSelect(false);
-    setSelectedParkIds(new Set());
-  }, []);
+  const sendMagicLink = async (emailRaw) => {
+    const email = normalizeEmail(emailRaw);
+    if (!email) return;
+
+    if (!isSupabaseConfigured || !supabase) {
+      // Fallback when env vars aren't configured locally
+      const u = { email, mode: 'demo' };
+      try {
+        localStorage.setItem(AUTH_USER_KEY, JSON.stringify(u));
+      } catch {
+        // ignore
+      }
+      const loaded = loadAccountData(email);
+      lastSavedDataRef.current = loaded;
+      setUser(u);
+      setData(loaded);
+      setEmailInput('');
+      return;
+    }
+
+    setMagicLinkSending(true);
+    setMagicLinkError('');
+    try {
+      const { error } = await supabase.auth.signInWithOtp({
+        email,
+        options: {
+          emailRedirectTo: window.location.origin,
+          shouldCreateUser: true,
+        },
+      });
+      if (error) {
+        setMagicLinkError(error.message || 'Could not send magic link. Please try again.');
+        return;
+      }
+      setMagicLinkSentTo(email);
+      setResendCooldown(60);
+    } catch {
+      setMagicLinkError('Network error while sending magic link. Please check your connection.');
+    } finally {
+      setMagicLinkSending(false);
+    }
+  };
 
   const handleLogin = (e) => {
     e.preventDefault();
-    const email = normalizeEmail(emailInput);
-    if (!email) return;
-    const u = { email, mode: 'email' };
-    try {
-      localStorage.setItem(AUTH_USER_KEY, JSON.stringify(u));
-    } catch {
-      // ignore storage errors
-    }
-    const loaded = loadAccountData(email);
-    lastSavedDataRef.current = loaded;
-    setUser(u);
-    setData(loaded);
-    setEmailInput('');
-    setPasswordInput('');
+    sendMagicLink(emailInput);
   };
 
   const handleDemoLogin = () => {
@@ -638,13 +998,32 @@ export default function App() {
     setData(loaded);
   };
 
-  const handleLogout = () => {
-    // Flush any pending data for current account before logging out
+  const handleLogout = async () => {
+    // Flush any pending local cache before signing out
     if (userEmailRef.current && lastSavedDataRef.current !== dataRef.current) {
       try {
         localStorage.setItem(accountStorageKey(userEmailRef.current), JSON.stringify(dataRef.current));
       } catch {
         // ignore storage errors
+      }
+    }
+    if (isCloudMode && supabase) {
+      try {
+        // Flush any unsynced edits before ending session on this device
+        if (cloudReady && lastSyncedCloudDataRef.current !== dataRef.current) {
+          await syncCloudAccount({
+            userId: user.id,
+            accountData: dataRef.current,
+            displayName: currentUserProfile.name,
+            handle: currentUserProfile.handle,
+            fallbackHandle: confirmedHandleRef.current,
+            homeAirport: currentUserProfile.homeAirport,
+            avatarColor: cloudAvatarColor,
+          });
+        }
+        await supabase.auth.signOut({ scope: 'local' });
+      } catch {
+        // proceed with local cleanup even if offline
       }
     }
     try {
@@ -656,7 +1035,14 @@ export default function App() {
       clearTimeout(toastTimerRef.current);
       toastTimerRef.current = null;
     }
+    loadedCloudUserIdRef.current = null;
+    confirmedHandleRef.current = '';
+    lastSyncedCloudDataRef.current = null;
     lastSavedDataRef.current = DEFAULT_DATA;
+    setCloudReady(false);
+    setSyncStatus('idle');
+    setHandleError('');
+    setCloudExplorers([]);
     setUser(null);
     setData(DEFAULT_DATA);
     setSelectedState(null);
@@ -672,7 +1058,8 @@ export default function App() {
     setToast(null);
     setGeneratedBrief(null);
     setEmailInput('');
-    setPasswordInput('');
+    setMagicLinkSentTo('');
+    setMagicLinkError('');
     setActiveTab('states');
   };
 
@@ -868,27 +1255,68 @@ export default function App() {
   const visitedCitiesCount = visitedCityIds.length;
 
   const leaderboardExplorers = useMemo(() => {
+    const imported = Array.isArray(data.importedFriends) ? data.importedFriends : EMPTY_ARRAY;
+    if (isCloudMode) {
+      const othersFromCloud = cloudExplorers.filter(
+        (acct) => acct && acct.id !== currentUserProfile.id && acct.isPublic !== false
+      );
+      const cloudHandles = new Set(othersFromCloud.map((ex) => ex.handle.toLowerCase()));
+      const uniqueImported = imported.filter(
+        (f) => f && !cloudHandles.has((f.handle || '').toLowerCase())
+      );
+      return [
+        ...(currentUserProfile.isPublic ? [currentUserProfile] : []),
+        ...othersFromCloud,
+        ...uniqueImported,
+      ];
+    }
     const othersFromDirectory = Object.values(directoryAccounts).filter(
       (acct) => acct && acct.id !== currentUserProfile.id && acct.isPublic !== false
     );
-    const imported = Array.isArray(data.importedFriends) ? data.importedFriends : EMPTY_ARRAY;
     return [
       ...(currentUserProfile.isPublic ? [currentUserProfile] : []),
       ...othersFromDirectory,
       ...imported,
     ];
-  }, [directoryAccounts, currentUserProfile, data.importedFriends]);
+  }, [isCloudMode, cloudExplorers, directoryAccounts, currentUserProfile, data.importedFriends]);
 
-  const toggleFollow = useCallback((id) => {
-    setData((prev) => {
-      const current = prev.followingIds || EMPTY_ARRAY;
+  const toggleFollow = useCallback(
+    (id) => {
+      const current = dataRef.current.followingIds || EMPTY_ARRAY;
       const exists = current.includes(id);
-      return {
-        ...prev,
-        followingIds: exists ? current.filter((x) => x !== id) : [...current, id],
-      };
-    });
-  }, []);
+      const shouldFollow = !exists;
+
+      setData((prev) => {
+        const prevList = prev.followingIds || EMPTY_ARRAY;
+        return {
+          ...prev,
+          followingIds: shouldFollow
+            ? [...new Set([...prevList, id])]
+            : prevList.filter((x) => x !== id),
+        };
+      });
+
+      const activeUser = userRef.current;
+      if (activeUser?.mode === 'cloud' && activeUser.id && !id.startsWith('friend_') && !id.startsWith('acct_')) {
+        setCloudFollow(activeUser.id, id, shouldFollow).then((res) => {
+          if (!res.ok) {
+            // Roll back optimistic toggle if cloud write failed
+            setData((prev) => {
+              const prevList = prev.followingIds || EMPTY_ARRAY;
+              return {
+                ...prev,
+                followingIds: exists
+                  ? [...new Set([...prevList, id])]
+                  : prevList.filter((x) => x !== id),
+              };
+            });
+            showToast('Could not update follow status — please check your connection.');
+          }
+        });
+      }
+    },
+    [showToast]
+  );
 
   const importFriendProfile = useCallback((friend) => {
     setData((prev) => {
@@ -927,12 +1355,15 @@ export default function App() {
     }));
     showToast(
       nextPublic
-        ? 'Your profile is now shown on this device’s Field Board.'
-        : 'Private Mode enabled — your profile is hidden from the board.'
+        ? userRef.current?.mode === 'cloud'
+          ? 'Discoverable Mode on — other explorers can now find and follow you live.'
+          : 'Your profile is now shown on this device’s Field Board.'
+        : 'Private Mode enabled — your profile is hidden from other explorers.'
     );
   }, [showToast]);
 
   const updateProfileField = (field, value) => {
+    if (field === 'handle') setHandleError('');
     setData((prev) => ({
       ...prev,
       profile: { ...(prev.profile || {}), [field]: value },
@@ -1214,7 +1645,19 @@ export default function App() {
   const statesProgressPct = Math.round((visitedStatesCount / 50) * 100);
   const parksProgressPct = Math.round((visitedParksCount / 63) * 100);
 
-  // Auth Screen
+  // Initial session restore loading screen (prevents flash when returning from a Magic Link)
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-[#FAF8F5] flex items-center justify-center p-5 topo-bg">
+        <div className="bg-white rounded-3xl px-8 py-7 shadow-xl border border-[#1B4332]/10 flex items-center gap-3.5 text-[#1B4332]">
+          <RefreshCw className="w-5 h-5 animate-spin text-[#C85A32]" aria-hidden="true" />
+          <span className="font-serif text-lg font-bold">Opening your Roam50 passport…</span>
+        </div>
+      </div>
+    );
+  }
+
+  // Auth Screen (Passwordless Email Magic Link + Optional Local Demo)
   if (!user) {
     return (
       <div className="min-h-screen bg-[#FAF8F5] flex items-center justify-center p-5 topo-bg">
@@ -1224,59 +1667,109 @@ export default function App() {
               <Compass className="w-4 h-4" aria-hidden="true" /> National Park Field Guide
             </div>
             <h1 className="font-serif text-4xl font-bold tracking-tight">Roam50</h1>
-            <p className="text-sm text-[#FAF8F5]/80 mt-2">
-              Track all 50 U.S. states, stamp all 63 National Parks, check off the Top 50 U.S. cities, and compare journeys with friends & family.
+            <p className="text-sm text-[#FAF8F5]/85 mt-2">
+              Track all 50 U.S. states, stamp all 63 National Parks, check off the Top 50 U.S. cities, and follow friends & family live across devices.
             </p>
           </div>
-          <form onSubmit={handleLogin} className="p-7 space-y-4">
-            <div>
-              <label
-                htmlFor="login-email"
-                className="block text-xs font-semibold uppercase tracking-wider text-[#1B4332]/75 mb-1.5"
-              >
-                Email
-              </label>
-              <input
-                id="login-email"
-                type="email"
-                required
-                value={emailInput}
-                onChange={(e) => setEmailInput(e.target.value)}
-                placeholder="you@example.com"
-                className="w-full px-4 py-3 rounded-xl border border-[#1B4332]/15 bg-[#FAF8F5] focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
-              />
+
+          {magicLinkSentTo ? (
+            <div className="p-7 space-y-5">
+              <div className="rounded-2xl bg-[#1B4332]/[0.06] border border-[#1B4332]/15 p-5 text-center space-y-2.5">
+                <div className="w-12 h-12 rounded-2xl bg-[#1B4332] text-[#D4A373] flex items-center justify-center mx-auto">
+                  <MailCheck className="w-6 h-6" aria-hidden="true" />
+                </div>
+                <h2 className="font-serif text-2xl font-bold text-[#1B4332]">Check Your Inbox</h2>
+                <p className="text-sm text-[#1F2933]/80">
+                  We sent a one-tap magic sign-in link to{' '}
+                  <strong className="text-[#1B4332] break-all">{magicLinkSentTo}</strong>.
+                </p>
+                <p className="text-xs text-[#1F2933]/70">
+                  Open the link on this device to sign in and sync your progress to the cloud. Don’t see it? Check Spam or Promotions.
+                </p>
+              </div>
+
+              {magicLinkError && (
+                <p role="alert" className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
+                  {magicLinkError}
+                </p>
+              )}
+
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  disabled={magicLinkSending || resendCooldown > 0}
+                  onClick={() => sendMagicLink(magicLinkSentTo)}
+                  className="w-full min-h-[44px] py-3 rounded-xl bg-[#1B4332] hover:bg-[#2D6A4F] disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-semibold transition"
+                >
+                  {magicLinkSending
+                    ? 'Sending Magic Link…'
+                    : resendCooldown > 0
+                    ? `Resend Magic Link (${resendCooldown}s)`
+                    : 'Resend Magic Link'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMagicLinkSentTo('');
+                    setMagicLinkError('');
+                  }}
+                  className="w-full min-h-[44px] py-3 rounded-xl border border-[#1B4332]/20 text-[#1B4332] text-sm font-semibold hover:bg-[#1B4332]/5 transition"
+                >
+                  Use a Different Email
+                </button>
+              </div>
             </div>
-            <div>
-              <label
-                htmlFor="login-password"
-                className="block text-xs font-semibold uppercase tracking-wider text-[#1B4332]/75 mb-1.5"
+          ) : (
+            <form onSubmit={handleLogin} className="p-7 space-y-4">
+              <div>
+                <label
+                  htmlFor="login-email"
+                  className="block text-xs font-semibold uppercase tracking-wider text-[#1B4332]/75 mb-1.5"
+                >
+                  Email Address
+                </label>
+                <input
+                  id="login-email"
+                  type="email"
+                  required
+                  autoComplete="email"
+                  value={emailInput}
+                  onChange={(e) => {
+                    setEmailInput(e.target.value);
+                    if (magicLinkError) setMagicLinkError('');
+                  }}
+                  placeholder="you@example.com"
+                  className="w-full min-h-[44px] px-4 py-3 rounded-xl border border-[#1B4332]/15 bg-[#FAF8F5] focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
+                />
+                <p className="text-[11px] text-[#1F2933]/70 mt-1.5">
+                  No password to remember — we’ll email you a magic link to sign in and sync your passport across devices.
+                </p>
+              </div>
+
+              {magicLinkError && (
+                <p role="alert" className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
+                  {magicLinkError}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={magicLinkSending}
+                className="w-full min-h-[44px] py-3.5 rounded-xl bg-[#1B4332] hover:bg-[#2D6A4F] disabled:opacity-60 text-white font-semibold flex items-center justify-center gap-2 transition"
               >
-                Password
-              </label>
-              <input
-                id="login-password"
-                type="password"
-                required
-                value={passwordInput}
-                onChange={(e) => setPasswordInput(e.target.value)}
-                placeholder="••••••••"
-                className="w-full px-4 py-3 rounded-xl border border-[#1B4332]/15 bg-[#FAF8F5] focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
-              />
-            </div>
-            <button
-              type="submit"
-              className="w-full min-h-[44px] py-3.5 rounded-xl bg-[#1B4332] text-white font-semibold hover:bg-[#2D6A4F] transition"
-            >
-              Sign In / Create Account
-            </button>
-            <button
-              type="button"
-              onClick={handleDemoLogin}
-              className="w-full min-h-[44px] py-3 rounded-xl border border-[#1B4332]/20 text-[#1B4332] font-semibold hover:bg-[#1B4332]/5 transition"
-            >
-              Preview Demo
-            </button>
-          </form>
+                <Mail className="w-4 h-4" aria-hidden="true" />
+                {magicLinkSending ? 'Sending Magic Link…' : 'Send Magic Link'}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleDemoLogin}
+                className="w-full min-h-[44px] py-3 rounded-xl border border-[#1B4332]/20 text-[#1B4332] font-semibold hover:bg-[#1B4332]/5 transition"
+              >
+                Preview Demo (Local Only)
+              </button>
+            </form>
+          )}
         </div>
       </div>
     );
@@ -1293,8 +1786,32 @@ export default function App() {
             </div>
             <div className="flex items-center">
               <span className="font-serif text-lg sm:text-xl font-bold text-[#1B4332]">Roam50</span>
-              <span className="hidden sm:inline-block ml-2 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#1B4332]/10 text-[#1B4332]">
-                {user.mode === 'demo' ? 'Demo' : 'Saved Locally'}
+              <span
+                className={`hidden sm:inline-flex items-center gap-1 ml-2 text-[11px] font-semibold px-2.5 py-0.5 rounded-full ${
+                  isCloudMode
+                    ? syncStatus === 'offline'
+                      ? 'bg-[#C85A32]/15 text-[#C85A32]'
+                      : 'bg-[#1B4332]/10 text-[#1B4332]'
+                    : 'bg-[#D4A373]/30 text-[#1B4332]'
+                }`}
+              >
+                {isCloudMode ? (
+                  syncStatus === 'offline' ? (
+                    <>
+                      <CloudOff className="w-3 h-3" aria-hidden="true" /> Offline Cache
+                    </>
+                  ) : syncStatus === 'syncing' ? (
+                    <>
+                      <RefreshCw className="w-3 h-3 animate-spin" aria-hidden="true" /> Syncing…
+                    </>
+                  ) : (
+                    <>
+                      <Cloud className="w-3 h-3" aria-hidden="true" /> Cloud Synced
+                    </>
+                  )
+                ) : (
+                  'Demo (Local)'
+                )}
               </span>
             </div>
           </div>
@@ -1753,6 +2270,9 @@ export default function App() {
               explorers={leaderboardExplorers}
               followingIds={data.followingIds || EMPTY_ARRAY}
               nextStateCodes={nextStateCodes}
+              isCloudMode={isCloudMode}
+              explorersLoading={explorersLoading}
+              onRefreshExplorers={() => refreshCloudExplorers(false)}
               onToggleFollow={toggleFollow}
               onImportFriend={importFriendProfile}
               onRemoveFriend={removeImportedFriend}
@@ -1979,15 +2499,27 @@ export default function App() {
             <section className="bg-white rounded-3xl p-6 border border-[#1B4332]/10 space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <div>
-                  <h2 className="font-serif text-2xl font-bold text-[#1B4332]">Account & Backup</h2>
-                  <p className="text-xs text-[#1F2933]/70 mt-0.5">{user.email}</p>
+                  <h2 className="font-serif text-2xl font-bold text-[#1B4332]">Account & Cloud Sync</h2>
+                  <p className="text-xs text-[#1F2933]/70 mt-0.5 flex flex-wrap items-center gap-1.5">
+                    <span>{user.email}</span>
+                    <span>·</span>
+                    <span className="font-semibold text-[#1B4332]">
+                      {isCloudMode
+                        ? syncStatus === 'offline'
+                          ? 'Offline (cached locally)'
+                          : syncStatus === 'syncing'
+                          ? 'Syncing to cloud…'
+                          : 'Synced with Cloud'
+                        : 'Demo Mode (local only)'}
+                    </span>
+                  </p>
                 </div>
                 <button
                   type="button"
                   onClick={handleLogout}
-                  className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#1B4332]/15 text-xs font-semibold text-[#1B4332] flex items-center gap-1.5"
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl border border-[#1B4332]/15 text-xs font-semibold text-[#1B4332] flex items-center gap-1.5 shrink-0"
                 >
-                  <LogOut className="w-3.5 h-3.5" aria-hidden="true" /> Sign Out
+                  <LogOut className="w-3.5 h-3.5" aria-hidden="true" /> {isCloudMode ? 'Sign Out' : 'Sign In / Switch'}
                 </button>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-[#1B4332]/10">
@@ -2018,8 +2550,16 @@ export default function App() {
                     value={data.profile?.handle || ''}
                     onChange={(e) => updateProfileField('handle', e.target.value.slice(0, 24))}
                     placeholder={defaultHandleFromEmail(user.email)}
-                    className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
+                    aria-invalid={Boolean(handleError)}
+                    className={`w-full min-h-[42px] px-3 py-2 rounded-xl bg-[#FAF8F5] border text-sm font-mono focus:outline-none focus:ring-2 focus:ring-[#1B4332] ${
+                      handleError ? 'border-red-400' : 'border-[#1B4332]/15'
+                    }`}
                   />
+                  {handleError && (
+                    <p role="alert" className="text-[11px] text-red-700 font-medium mt-1">
+                      {handleError}
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label
@@ -2041,9 +2581,11 @@ export default function App() {
               </div>
               <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/10 cursor-pointer">
                 <div>
-                  <div className="text-xs font-bold text-[#1B4332]">Show on Explorers Field Board</div>
+                  <div className="text-xs font-bold text-[#1B4332]">Discoverable on Explorers Board</div>
                   <div className="text-[11px] text-[#1F2933]/75">
-                    Share your display name & totals with other accounts on this device (never email or notes)
+                    {isCloudMode
+                      ? 'Other signed-in Roam50 explorers can search, follow, and compare your display name, @handle, and visited counts live (never your email or notes). Uncheck for Private Mode.'
+                      : 'Share your display name & totals with other accounts on this device (never email or notes).'}
                   </div>
                 </div>
                 <input

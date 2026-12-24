@@ -24,6 +24,9 @@ import {
   Info,
   Bookmark,
   ClipboardPaste,
+  RefreshCw,
+  Link2,
+  Cloud,
 } from 'lucide-react';
 import { US_STATES } from '../data/statesData';
 import { NATIONAL_PARKS } from '../data/parksData';
@@ -171,6 +174,9 @@ const LeaderboardView = React.memo(function LeaderboardView({
   explorers,
   followingIds,
   nextStateCodes,
+  isCloudMode = false,
+  explorersLoading = false,
+  onRefreshExplorers,
   onToggleFollow,
   onImportFriend,
   onRemoveFriend,
@@ -189,11 +195,14 @@ const LeaderboardView = React.memo(function LeaderboardView({
   const [expandedSections, setExpandedSections] = useState({});
   const [showShareModal, setShowShareModal] = useState(false);
   const [focusImportOnOpen, setFocusImportOnOpen] = useState(false);
+  const [showOfflinePassportSection, setShowOfflinePassportSection] = useState(false);
   const [importCode, setImportCode] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedInvite, setCopiedInvite] = useState(false);
   const [showPrivacyNote, setShowPrivacyNote] = useState(false);
 
   const copyTimerRef = useRef(null);
+  const inviteCopyTimerRef = useRef(null);
   const heroShareBtnRef = useRef(null);
   const compareDialogRef = useRef(null);
   const compareCloseRef = useRef(null);
@@ -408,6 +417,12 @@ const LeaderboardView = React.memo(function LeaderboardView({
     [showShareModal, currentUserProfile]
   );
 
+  const myInviteUrl = useMemo(() => {
+    const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'https://roam50.furqan.one';
+    const cleanHandle = (currentUserProfile.handle || '').replace(/^@+/, '');
+    return cleanHandle ? `${origin}/?follow=${encodeURIComponent(cleanHandle)}` : origin;
+  }, [currentUserProfile.handle]);
+
   const importPreview = useMemo(() => {
     const trimmed = importCode.trim();
     if (!trimmed) return { status: 'empty', profile: null };
@@ -417,10 +432,10 @@ const LeaderboardView = React.memo(function LeaderboardView({
     if (decodedHandleLower === currentUserProfile.handle.toLowerCase()) {
       return { status: 'self', profile: decoded };
     }
-    const localMatch = explorers.some(
-      (ex) => ex.isLocalAccount && !ex.isCurrentUser && ex.handle.toLowerCase() === decodedHandleLower
+    const liveMatch = explorers.some(
+      (ex) => (ex.isLocalAccount || ex.isCloudAccount) && !ex.isCurrentUser && ex.handle.toLowerCase() === decodedHandleLower
     );
-    if (localMatch) {
+    if (liveMatch) {
       return { status: 'local_exists', profile: decoded };
     }
     const isUpdate = explorers.some((ex) => ex.isImportedFriend && ex.id === decoded.id);
@@ -449,6 +464,7 @@ const LeaderboardView = React.memo(function LeaderboardView({
   useEffect(() => {
     return () => {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (inviteCopyTimerRef.current) clearTimeout(inviteCopyTimerRef.current);
     };
   }, []);
 
@@ -460,7 +476,38 @@ const LeaderboardView = React.memo(function LeaderboardView({
 
   const openShareModal = (focusPaste = false) => {
     setFocusImportOnOpen(focusPaste);
+    if (focusPaste) setShowOfflinePassportSection(true);
     setShowShareModal(true);
+  };
+
+  const handleCopyInviteLink = async () => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(myInviteUrl);
+      setCopiedInvite(true);
+      if (inviteCopyTimerRef.current) clearTimeout(inviteCopyTimerRef.current);
+      inviteCopyTimerRef.current = setTimeout(() => setCopiedInvite(false), 1800);
+      showToast('Invite link copied — friends who sign in will sync and follow live!');
+    } catch {
+      showToast('Could not copy automatically — open Invite / Share to copy your link.');
+    }
+  };
+
+  const handleShareInviteLink = async () => {
+    const shareText = `Join me on Roam50 to track our 50 States, 63 National Parks & Top 50 Cities live!`;
+    if (navigator.share) {
+      try {
+        await navigator.share({
+          title: `${currentUserProfile.name} on Roam50`,
+          text: shareText,
+          url: myInviteUrl,
+        });
+        return;
+      } catch (err) {
+        if (err?.name === 'AbortError') return;
+      }
+    }
+    handleCopyInviteLink();
   };
 
   const handleCopyPassport = async () => {
@@ -502,7 +549,11 @@ const LeaderboardView = React.memo(function LeaderboardView({
       return;
     }
     if (importPreview.status === 'local_exists') {
-      showToast(`${importPreview.profile.name} is already listed via their account on this device.`);
+      showToast(
+        isCloudMode
+          ? `${importPreview.profile.name} is already live on the cloud Field Board!`
+          : `${importPreview.profile.name} is already listed via their account on this device.`
+      );
       return;
     }
     if (!importPreview.profile) {
@@ -524,13 +575,17 @@ const LeaderboardView = React.memo(function LeaderboardView({
 
   const metricGapText = useMemo(() => {
     if (!currentUserProfile.isPublic) {
-      return 'Private Mode is on — only you can see your stats here.';
+      return 'Private Mode is on — your profile is hidden from other explorers.';
     }
     if (isSoloBoard) {
-      return 'Add friends & family with a Roam50 Passport Code or sign in with another account on this device to compare.';
+      return isCloudMode
+        ? 'Invite friends & family with your Roam50 link — once they sign in, their progress updates here live automatically.'
+        : 'Add friends & family with a Roam50 Passport Code or sign in with Magic Link for live cloud sync.';
     }
     if (isEmptyFollowingScope) {
-      return 'Follow explorers from Everyone or add a friend’s Passport Code to build your circle.';
+      return isCloudMode
+        ? 'Follow explorers from Everyone to build your personal circle — updates sync automatically.'
+        : 'Follow explorers from Everyone or add a friend’s Passport Code to build your circle.';
     }
     if (!myEntry) {
       return 'Tap any explorer below to compare states, National Parks, and Top 50 cities.';
@@ -563,7 +618,7 @@ const LeaderboardView = React.memo(function LeaderboardView({
       return `Tied on score with ${nextAhead.name} (#${nextAhead.rank})`;
     }
     return `${rawDiff}% behind ${nextAhead.name} (#${nextAhead.rank})`;
-  }, [currentUserProfile.isPublic, isSoloBoard, isEmptyFollowingScope, myEntry, nextAhead, metric, scope]);
+  }, [currentUserProfile.isPublic, isSoloBoard, isCloudMode, isEmptyFollowingScope, myEntry, nextAhead, metric, scope]);
 
   const toggleSection = (key) => {
     setExpandedSections((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -575,14 +630,21 @@ const LeaderboardView = React.memo(function LeaderboardView({
       <section className="bg-[#1B4332] text-[#FAF8F5] rounded-3xl p-6 sm:p-8 topo-bg space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
           <div className="space-y-2">
-            <div className="flex items-center gap-2 text-xs uppercase tracking-widest text-[#D4A373] font-semibold">
+            <div className="flex flex-wrap items-center gap-2 text-xs uppercase tracking-widest text-[#D4A373] font-semibold">
               <Trophy className="w-4 h-4" aria-hidden="true" /> Explorers Field Board
+              {isCloudMode && (
+                <span className="inline-flex items-center gap-1 normal-case tracking-normal text-[11px] font-semibold px-2 py-0.5 rounded-full bg-white/15 text-[#FAF8F5]">
+                  <Cloud className="w-3 h-3 text-[#D4A373]" aria-hidden="true" /> Live Cloud
+                </span>
+              )}
             </div>
             {isZeroState ? (
               <>
                 <h2 className="font-serif text-3xl font-bold">Ready for Your First Stamp?</h2>
                 <p className="text-sm text-[#FAF8F5]/85 max-w-2xl">
-                  Log your visited states, National Parks, or Top 50 cities, then exchange Passport Codes with friends & family to compare journeys.
+                  {isCloudMode
+                    ? 'Log your visited states, National Parks, or Top 50 cities — your progress syncs automatically so friends & family can follow along live.'
+                    : 'Log your visited states, National Parks, or Top 50 cities, then exchange Passport Codes with friends & family to compare journeys.'}
                 </p>
               </>
             ) : isSoloBoard || isEmptyFollowingScope ? (
@@ -616,6 +678,18 @@ const LeaderboardView = React.memo(function LeaderboardView({
                 <Compass className="w-4 h-4" aria-hidden="true" /> Log Your States
               </button>
             )}
+            {isCloudMode && onRefreshExplorers && (
+              <button
+                type="button"
+                onClick={onRefreshExplorers}
+                disabled={explorersLoading}
+                aria-label="Refresh live explorers"
+                title="Refresh live explorers"
+                className="min-h-[44px] w-11 rounded-xl bg-white/15 hover:bg-white/25 disabled:opacity-60 text-white flex items-center justify-center transition"
+              >
+                <RefreshCw className={`w-4 h-4 ${explorersLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
+              </button>
+            )}
             <button
               type="button"
               onClick={onToggleVisibility}
@@ -627,7 +701,11 @@ const LeaderboardView = React.memo(function LeaderboardView({
               ) : (
                 <EyeOff className="w-4 h-4" aria-hidden="true" />
               )}
-              {currentUserProfile.isPublic ? 'On This Board' : 'Private Mode'}
+              {currentUserProfile.isPublic
+                ? isCloudMode
+                  ? 'Discoverable'
+                  : 'On This Board'
+                : 'Private Mode'}
             </button>
             <button
               ref={heroShareBtnRef}
@@ -635,7 +713,7 @@ const LeaderboardView = React.memo(function LeaderboardView({
               onClick={() => openShareModal(false)}
               className="min-h-[44px] px-4 py-2.5 rounded-xl bg-[#C85A32] hover:bg-[#b54e29] text-white text-xs font-semibold flex items-center gap-2 transition"
             >
-              <Share2 className="w-4 h-4" aria-hidden="true" /> Share / Add Friend
+              <Share2 className="w-4 h-4" aria-hidden="true" /> {isCloudMode ? 'Invite / Share' : 'Share / Add Friend'}
             </button>
           </div>
         </div>
@@ -643,7 +721,9 @@ const LeaderboardView = React.memo(function LeaderboardView({
         {/* Privacy Disclosure */}
         <div className="pt-2 border-t border-white/15 flex flex-wrap items-center justify-between gap-2 text-xs text-[#FAF8F5]/75">
           <span>
-            Real explorers only · Field Score averages your 50 States, 63 Parks & Top 50 Cities progress.
+            {isCloudMode
+              ? 'Live cloud explorers · Updates sync automatically across devices · Field Score averages States, Parks & Cities.'
+              : 'Real explorers only · Field Score averages your 50 States, 63 Parks & Top 50 Cities progress.'}
           </span>
           <button
             type="button"
@@ -657,10 +737,20 @@ const LeaderboardView = React.memo(function LeaderboardView({
 
         {showPrivacyNote && (
           <div className="rounded-2xl bg-white/10 p-3.5 text-xs text-[#FAF8F5]/90 leading-relaxed">
-            Your Roam50 trips stay saved locally in your browser. <strong>On This Board</strong> lets other accounts
-            signed in on this browser compare totals with you; <strong>Private Mode</strong> hides your profile from
-            them. Shared Passport Codes include only your display name, handle, optional home airport, and visited
-            state/park/city codes—never your email or personal trip notes.
+            {isCloudMode ? (
+              <>
+                Your progress syncs to your Roam50 cloud account. <strong>Discoverable</strong> mode lets other
+                signed-in explorers search, follow, and compare your display name, handle, optional home airport, and
+                visited state/park/city counts live. Switch on <strong>Private Mode</strong> anytime to hide your
+                profile from everyone else. Your email address, trip notes, and saved briefs are always strictly private.
+              </>
+            ) : (
+              <>
+                Demo mode saves trips locally in your browser. Sign in with an Email Magic Link to sync across devices
+                and follow friends live. Shared Passport Codes include only your display name, handle, optional home
+                airport, and visited state/park/city codes—never your email or personal trip notes.
+              </>
+            )}
           </div>
         )}
       </section>
@@ -679,7 +769,9 @@ const LeaderboardView = React.memo(function LeaderboardView({
                 {currentUserProfile.visitedCities.length}/{TOTAL_CITIES} Cities
               </div>
               <p className="text-xs text-[#1F2933]/75">
-                {isSoloBoard
+                {isCloudMode
+                  ? 'Your profile is hidden from all other Roam50 explorers. You can still follow and compare with discoverable friends below.'
+                  : isSoloBoard
                   ? 'Your profile is hidden from other accounts on this device. You can still paste friends’ codes below.'
                   : 'You can still compare passports with friends below without appearing on the board.'}
               </p>
@@ -690,7 +782,7 @@ const LeaderboardView = React.memo(function LeaderboardView({
             onClick={onToggleVisibility}
             className="min-h-[44px] px-4 py-2 rounded-xl bg-[#1B4332] text-white text-xs font-semibold shrink-0"
           >
-            Show on Board
+            {isCloudMode ? 'Make Discoverable' : 'Show on Board'}
           </button>
         </section>
       )}
@@ -870,6 +962,11 @@ const LeaderboardView = React.memo(function LeaderboardView({
                           {ex.isCurrentUser && (
                             <span className="text-[11px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-[#C85A32] text-white">
                               You
+                            </span>
+                          )}
+                          {ex.isCloudAccount && !ex.isCurrentUser && (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#1B4332]/10 text-[#1B4332]">
+                              <Cloud className="w-3 h-3" aria-hidden="true" /> Live
                             </span>
                           )}
                           {ex.isLocalAccount && !ex.isCurrentUser && (
@@ -1081,32 +1178,60 @@ const LeaderboardView = React.memo(function LeaderboardView({
               <Users className="w-6 h-6" aria-hidden="true" />
             </div>
             <div className="space-y-1.5 max-w-lg mx-auto">
-              <h3 className="font-serif text-2xl font-bold text-[#1B4332]">Start Your Travel Circle</h3>
+              <h3 className="font-serif text-2xl font-bold text-[#1B4332]">
+                {isCloudMode ? 'Invite Friends & Family' : 'Start Your Travel Circle'}
+              </h3>
               <p className="text-sm text-[#1F2933]/75">
-                Copy your Roam50 Passport Code to text friends & family anywhere in the U.S., or paste a code they sent you to compare States, National Parks, and Top 50 Cities.
+                {isCloudMode
+                  ? 'Share your Roam50 invite link—once friends sign in with their email magic link, they appear here automatically and every state, park, or city update syncs live.'
+                  : 'Copy your Roam50 Passport Code to text friends & family anywhere in the U.S., or paste a code they sent you to compare States, National Parks, and Top 50 Cities.'}
               </p>
             </div>
-            <div className="flex flex-wrap justify-center gap-2.5 pt-1">
-              <button
-                type="button"
-                onClick={handleCopyPassport}
-                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1B4332] hover:bg-[#2D6A4F] text-white text-xs font-semibold flex items-center gap-2 transition"
-              >
-                {copiedCode ? (
-                  <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
-                ) : (
-                  <Copy className="w-4 h-4" aria-hidden="true" />
-                )}
-                {copiedCode ? 'Copied My Code!' : 'Copy My Passport Code'}
-              </button>
-              <button
-                type="button"
-                onClick={() => openShareModal(true)}
-                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#C85A32] hover:bg-[#b54e29] text-white text-xs font-semibold flex items-center gap-2 transition"
-              >
-                <ClipboardPaste className="w-4 h-4" aria-hidden="true" /> Paste a Friend’s Code
-              </button>
-            </div>
+            {isCloudMode ? (
+              <div className="flex flex-wrap justify-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={handleCopyInviteLink}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1B4332] hover:bg-[#2D6A4F] text-white text-xs font-semibold flex items-center gap-2 transition"
+                >
+                  {copiedInvite ? (
+                    <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                  ) : (
+                    <Link2 className="w-4 h-4" aria-hidden="true" />
+                  )}
+                  {copiedInvite ? 'Copied Invite Link!' : 'Copy Invite Link'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleShareInviteLink}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#C85A32] hover:bg-[#b54e29] text-white text-xs font-semibold flex items-center gap-2 transition"
+                >
+                  <Share2 className="w-4 h-4" aria-hidden="true" /> Share Invite
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-wrap justify-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={handleCopyPassport}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1B4332] hover:bg-[#2D6A4F] text-white text-xs font-semibold flex items-center gap-2 transition"
+                >
+                  {copiedCode ? (
+                    <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                  ) : (
+                    <Copy className="w-4 h-4" aria-hidden="true" />
+                  )}
+                  {copiedCode ? 'Copied My Code!' : 'Copy My Passport Code'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openShareModal(true)}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#C85A32] hover:bg-[#b54e29] text-white text-xs font-semibold flex items-center gap-2 transition"
+                >
+                  <ClipboardPaste className="w-4 h-4" aria-hidden="true" /> Paste a Friend’s Code
+                </button>
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -1508,104 +1633,177 @@ const LeaderboardView = React.memo(function LeaderboardView({
                 </span>
               </div>
               <p className="text-[11px] text-[#FAF8F5]/75">
-                Includes display name, handle, optional home airport, and visited state, park & city codes. No email or private notes.
+                {isCloudMode
+                  ? 'Anyone who signs in via your invite link automatically follows your live passport—no file transfers needed.'
+                  : 'Includes display name, handle, optional home airport, and visited state, park & city codes. No email or private notes.'}
               </p>
             </div>
 
-            <div className="space-y-2">
-              <label
-                htmlFor="my-passport-code"
-                className="block text-xs font-bold uppercase tracking-wider text-[#1B4332]/75"
-              >
-                Your Passport Code
-              </label>
-              <div className="flex flex-col sm:flex-row gap-2">
-                <input
-                  id="my-passport-code"
-                  readOnly
-                  value={myPassportCode}
-                  onFocus={(e) => e.target.select()}
-                  className="flex-1 min-h-[44px] px-3 py-2.5 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-xs font-mono text-[#1F2933] truncate"
-                />
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={handleCopyPassport}
-                    className="min-h-[44px] flex-1 sm:flex-none px-4 py-2.5 rounded-xl bg-[#1B4332] text-white text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0"
-                  >
-                    {copiedCode ? (
-                      <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                    )}
-                    {copiedCode ? 'Copied' : 'Copy'}
-                  </button>
-                  {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+            {/* Live Cloud Invite Link (Primary when signed in with Cloud Sync) */}
+            {isCloudMode && (
+              <div className="space-y-2">
+                <label
+                  htmlFor="my-invite-link"
+                  className="block text-xs font-bold uppercase tracking-wider text-[#1B4332]/75"
+                >
+                  Live Invite Link
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    id="my-invite-link"
+                    readOnly
+                    value={myInviteUrl}
+                    onFocus={(e) => e.target.select()}
+                    className="flex-1 min-h-[44px] px-3 py-2.5 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-xs font-mono text-[#1F2933] truncate"
+                  />
+                  <div className="flex gap-2">
                     <button
                       type="button"
-                      onClick={handleNativeShare}
-                      className="min-h-[44px] flex-1 sm:flex-none px-4 py-2.5 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/20 text-[#1B4332] text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0"
+                      onClick={handleCopyInviteLink}
+                      className="min-h-[44px] flex-1 sm:flex-none px-4 py-2.5 rounded-xl bg-[#1B4332] text-white text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0"
                     >
-                      <Share2 className="w-3.5 h-3.5" aria-hidden="true" /> Share
+                      {copiedInvite ? (
+                        <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      ) : (
+                        <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                      {copiedInvite ? 'Copied' : 'Copy Link'}
                     </button>
-                  )}
+                    {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+                      <button
+                        type="button"
+                        onClick={handleShareInviteLink}
+                        className="min-h-[44px] flex-1 sm:flex-none px-4 py-2.5 rounded-xl bg-[#C85A32] text-white text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0"
+                      >
+                        <Share2 className="w-3.5 h-3.5" aria-hidden="true" /> Share
+                      </button>
+                    )}
+                  </div>
                 </div>
+                {!currentUserProfile.isPublic && (
+                  <p className="text-[11px] text-[#C85A32] font-medium">
+                    Heads up: Private Mode is currently on, so friends won’t see you until you switch back to Discoverable.
+                  </p>
+                )}
               </div>
-            </div>
+            )}
 
-            <form onSubmit={handleSubmitImport} className="space-y-3 pt-3 border-t border-[#1B4332]/10">
-              <label
-                htmlFor="friend-passport-code"
-                className="block text-xs font-bold uppercase tracking-wider text-[#1B4332]/75"
-              >
-                Add or Update a Friend’s Passport Code
-              </label>
-              <textarea
-                ref={importTextareaRef}
-                id="friend-passport-code"
-                rows={3}
-                value={importCode}
-                onChange={(e) => setImportCode(e.target.value)}
-                placeholder="Paste a ROAM50-... code or an entire shared text message here"
-                className="w-full p-3 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
-              />
+            {isCloudMode && (
+              <div className="pt-2 border-t border-[#1B4332]/10">
+                <button
+                  type="button"
+                  onClick={() => setShowOfflinePassportSection((v) => !v)}
+                  aria-expanded={showOfflinePassportSection}
+                  className="text-xs font-semibold text-[#1B4332]/75 hover:text-[#1B4332] flex items-center gap-1.5"
+                >
+                  <ClipboardPaste className="w-3.5 h-3.5" aria-hidden="true" />
+                  {showOfflinePassportSection
+                    ? 'Hide Offline Passport Codes'
+                    : 'Using Offline Passport Codes (for friends without an account)?'}
+                </button>
+              </div>
+            )}
 
-              {importPreview.status === 'valid' || importPreview.status === 'update' ? (
-                <div className="rounded-xl bg-[#1B4332]/10 border border-[#1B4332]/20 px-3.5 py-2.5 text-xs text-[#1B4332] flex items-center justify-between gap-2">
-                  <span>
-                    <strong>{importPreview.profile.name}</strong> ({importPreview.profile.handle}) ·{' '}
-                    {importPreview.profile.visitedStates.length} states ·{' '}
-                    {importPreview.profile.visitedParks.length} parks ·{' '}
-                    {importPreview.profile.visitedCities.length} cities
-                  </span>
-                  <span className="font-bold uppercase text-[10px] px-2 py-0.5 rounded-full bg-[#1B4332] text-white shrink-0">
-                    {importPreview.status === 'update' ? 'Update' : 'Ready'}
-                  </span>
+            {(!isCloudMode || showOfflinePassportSection) && (
+              <>
+                <div className="space-y-2">
+                  <label
+                    htmlFor="my-passport-code"
+                    className="block text-xs font-bold uppercase tracking-wider text-[#1B4332]/75"
+                  >
+                    {isCloudMode ? 'Offline Passport Code' : 'Your Passport Code'}
+                  </label>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      id="my-passport-code"
+                      readOnly
+                      value={myPassportCode}
+                      onFocus={(e) => e.target.select()}
+                      className="flex-1 min-h-[44px] px-3 py-2.5 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-xs font-mono text-[#1F2933] truncate"
+                    />
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={handleCopyPassport}
+                        className="min-h-[44px] flex-1 sm:flex-none px-4 py-2.5 rounded-xl bg-[#1B4332] text-white text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0"
+                      >
+                        {copiedCode ? (
+                          <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                        {copiedCode ? 'Copied' : 'Copy'}
+                      </button>
+                      {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+                        <button
+                          type="button"
+                          onClick={handleNativeShare}
+                          className="min-h-[44px] flex-1 sm:flex-none px-4 py-2.5 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/20 text-[#1B4332] text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0"
+                        >
+                          <Share2 className="w-3.5 h-3.5" aria-hidden="true" /> Share
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
-              ) : importPreview.status === 'self' ? (
-                <p className="text-xs text-[#C85A32] font-medium">
-                  That’s your own Passport Code — send it to a friend so they can add you.
-                </p>
-              ) : importPreview.status === 'local_exists' ? (
-                <p className="text-xs text-[#C85A32] font-medium">
-                  {importPreview.profile.name} ({importPreview.profile.handle}) is already on your board via their account on this device.
-                </p>
-              ) : importPreview.status === 'invalid' ? (
-                <p className="text-xs text-red-700 font-medium">
-                  Code not recognized yet — make sure the full ROAM50-... code is included.
-                </p>
-              ) : null}
 
-              <button
-                type="submit"
-                disabled={importPreview.status !== 'valid' && importPreview.status !== 'update'}
-                className="w-full min-h-[44px] py-3 rounded-xl bg-[#C85A32] hover:bg-[#b54e29] disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm font-semibold transition"
-              >
-                {importPreview.status === 'update'
-                  ? `Update ${importPreview.profile?.name}'s Passport`
-                  : 'Add Friend to Field Board'}
-              </button>
-            </form>
+                <form onSubmit={handleSubmitImport} className="space-y-3 pt-3 border-t border-[#1B4332]/10">
+                  <label
+                    htmlFor="friend-passport-code"
+                    className="block text-xs font-bold uppercase tracking-wider text-[#1B4332]/75"
+                  >
+                    Add or Update a Friend’s Offline Passport Code
+                  </label>
+                  <textarea
+                    ref={importTextareaRef}
+                    id="friend-passport-code"
+                    rows={3}
+                    value={importCode}
+                    onChange={(e) => setImportCode(e.target.value)}
+                    placeholder="Paste a ROAM50-... code or an entire shared text message here"
+                    className="w-full p-3 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
+                  />
+
+                  {importPreview.status === 'valid' || importPreview.status === 'update' ? (
+                    <div className="rounded-xl bg-[#1B4332]/10 border border-[#1B4332]/20 px-3.5 py-2.5 text-xs text-[#1B4332] flex items-center justify-between gap-2">
+                      <span>
+                        <strong>{importPreview.profile.name}</strong> ({importPreview.profile.handle}) ·{' '}
+                        {importPreview.profile.visitedStates.length} states ·{' '}
+                        {importPreview.profile.visitedParks.length} parks ·{' '}
+                        {importPreview.profile.visitedCities.length} cities
+                      </span>
+                      <span className="font-bold uppercase text-[10px] px-2 py-0.5 rounded-full bg-[#1B4332] text-white shrink-0">
+                        {importPreview.status === 'update' ? 'Update' : 'Ready'}
+                      </span>
+                    </div>
+                  ) : importPreview.status === 'self' ? (
+                    <p className="text-xs text-[#C85A32] font-medium">
+                      That’s your own Passport Code — send it to a friend so they can add you.
+                    </p>
+                  ) : importPreview.status === 'local_exists' ? (
+                    <p className="text-xs text-[#C85A32] font-medium">
+                      {isCloudMode
+                        ? `${importPreview.profile.name} (${importPreview.profile.handle}) is already live on the cloud Field Board.`
+                        : `${importPreview.profile.name} (${importPreview.profile.handle}) is already on your board via their account on this device.`}
+                    </p>
+                  ) : importPreview.status === 'invalid' ? (
+                    <p className="text-xs text-red-700 font-medium">
+                      Code not recognized yet — make sure the full ROAM50-... code is included.
+                    </p>
+                  ) : null}
+
+                  <button
+                    type="submit"
+                    disabled={importPreview.status !== 'valid' && importPreview.status !== 'update'}
+                    className="w-full min-h-[44px] py-3 rounded-xl bg-[#C85A32] hover:bg-[#b54e29] disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm font-semibold transition"
+                  >
+                    {importPreview.status === 'update'
+                      ? `Update ${importPreview.profile?.name}'s Passport`
+                      : 'Add Friend to Field Board'}
+                  </button>
+                </form>
+              </>
+            )}
           </div>
         </div>
       )}
