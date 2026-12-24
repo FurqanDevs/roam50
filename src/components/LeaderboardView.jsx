@@ -41,6 +41,7 @@ import {
   decodePassportCode,
 } from '../data/communityData';
 import { useDialogModal } from '../hooks/useDialogModal';
+import { Roam50Mark } from './Roam50Logo';
 
 const METRIC_TABS = [
   { id: 'combined', label: 'All-Around', icon: Award },
@@ -1618,8 +1619,17 @@ const LeaderboardView = React.memo(function LeaderboardView({
             </div>
 
             {/* Human-Readable Passport Preview Card */}
-            <div className="rounded-2xl bg-[#1B4332] text-[#FAF8F5] p-4 topo-bg space-y-2">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="rounded-2xl bg-[#1B4332] text-[#FAF8F5] p-4 topo-bg space-y-2.5 relative overflow-hidden">
+              <Roam50Mark
+                size={88}
+                tone="stamp"
+                className="text-[#D4A373]/[0.12] absolute -right-3 -bottom-4 pointer-events-none -rotate-12"
+              />
+              <div className="relative z-10 flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-[#D4A373]">
+                <Roam50Mark size={18} tone="inverse" simplified />
+                <span>Roam50 Passport</span>
+              </div>
+              <div className="relative z-10 flex items-center justify-between gap-2 flex-wrap">
                 <div>
                   <div className="font-serif font-bold text-lg">{currentUserProfile.name}</div>
                   <div className="text-xs text-[#FAF8F5]/80">
@@ -1632,7 +1642,7 @@ const LeaderboardView = React.memo(function LeaderboardView({
                   {currentUserProfile.visitedCities.length}/50
                 </span>
               </div>
-              <p className="text-[11px] text-[#FAF8F5]/75">
+              <p className="relative z-10 text-[11px] text-[#FAF8F5]/75">
                 {isCloudMode
                   ? 'Anyone who signs in via your invite link automatically follows your live passport—no file transfers needed.'
                   : 'Includes display name, handle, optional home airport, and visited state, park & city codes. No email or private notes.'}

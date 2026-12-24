@@ -14,7 +14,6 @@ import {
   X,
   RotateCcw,
   LogOut,
-  Compass,
   Search,
   Bookmark,
   Trophy,
@@ -51,6 +50,7 @@ import {
   subscribeToExplorersRealtime,
 } from './lib/supabase';
 import BulkSelectToolbar from './components/BulkSelectToolbar';
+import Roam50Logo, { Roam50Mark } from './components/Roam50Logo';
 import { useDialogModal } from './hooks/useDialogModal';
 
 const LeaderboardView = lazy(() => import('./components/LeaderboardView'));
@@ -1604,6 +1604,10 @@ export default function App() {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      showToast('Backup file is too large (2 MB max).');
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       try {
@@ -1649,9 +1653,12 @@ export default function App() {
   if (authLoading) {
     return (
       <div className="min-h-screen bg-[#FAF8F5] flex items-center justify-center p-5 topo-bg">
-        <div className="bg-white rounded-3xl px-8 py-7 shadow-xl border border-[#1B4332]/10 flex items-center gap-3.5 text-[#1B4332]">
-          <RefreshCw className="w-5 h-5 animate-spin text-[#C85A32]" aria-hidden="true" />
-          <span className="font-serif text-lg font-bold">Opening your Roam50 passport…</span>
+        <div className="bg-white rounded-3xl px-7 py-6 shadow-xl border border-[#1B4332]/10 flex items-center gap-3.5 text-[#1B4332]">
+          <Roam50Mark size={36} tone="default" className="shrink-0" />
+          <div className="flex items-center gap-2.5">
+            <RefreshCw className="w-4 h-4 animate-spin text-[#C85A32]" aria-hidden="true" />
+            <span className="font-serif text-lg font-bold">Opening your Roam50 passport…</span>
+          </div>
         </div>
       </div>
     );
@@ -1662,14 +1669,25 @@ export default function App() {
     return (
       <div className="min-h-screen bg-[#FAF8F5] flex items-center justify-center p-5 topo-bg">
         <div className="w-full max-w-md bg-white rounded-3xl shadow-xl border border-[#1B4332]/10 overflow-hidden">
-          <div className="bg-[#1B4332] text-[#FAF8F5] p-8 relative">
-            <div className="flex items-center gap-2 text-[#D4A373] text-xs font-semibold uppercase tracking-widest mb-2">
-              <Compass className="w-4 h-4" aria-hidden="true" /> National Park Field Guide
+          <div className="bg-[#1B4332] text-[#FAF8F5] p-8 relative overflow-hidden">
+            <Roam50Mark
+              size={128}
+              tone="stamp"
+              className="text-[#FAF8F5]/[0.07] absolute -right-5 -bottom-6 pointer-events-none rotate-12"
+            />
+            <div className="relative z-10">
+              <Roam50Logo
+                variant="horizontal"
+                tone="inverse"
+                size="lg"
+                showTagline
+                tagline="National Park Field Guide"
+                as="h1"
+              />
+              <p className="text-sm text-[#FAF8F5]/85 mt-3.5">
+                Track all 50 U.S. states, stamp all 63 National Parks, check off the Top 50 U.S. cities, and follow friends & family live across devices.
+              </p>
             </div>
-            <h1 className="font-serif text-4xl font-bold tracking-tight">Roam50</h1>
-            <p className="text-sm text-[#FAF8F5]/85 mt-2">
-              Track all 50 U.S. states, stamp all 63 National Parks, check off the Top 50 U.S. cities, and follow friends & family live across devices.
-            </p>
           </div>
 
           {magicLinkSentTo ? (
@@ -1780,14 +1798,17 @@ export default function App() {
       {/* Top Bar */}
       <header className="sticky top-0 z-30 bg-[#FAF8F5]/95 backdrop-blur-md border-b border-[#1B4332]/10">
         <div className="max-w-6xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 shrink-0">
-            <div className="w-9 h-9 rounded-xl bg-[#1B4332] text-[#FAF8F5] flex items-center justify-center font-serif font-bold text-lg">
-              R
-            </div>
-            <div className="flex items-center">
-              <span className="font-serif text-lg sm:text-xl font-bold text-[#1B4332]">Roam50</span>
-              <span
-                className={`hidden sm:inline-flex items-center gap-1 ml-2 text-[11px] font-semibold px-2.5 py-0.5 rounded-full ${
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => navigateToTab('states')}
+              aria-label="Roam50 Home"
+              className="rounded-xl focus:outline-none focus:ring-2 focus:ring-[#1B4332]/40 transition hover:opacity-90"
+            >
+              <Roam50Logo variant="horizontal" tone="default" size="md" />
+            </button>
+            <span
+              className={`hidden sm:inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded-full ${
                   isCloudMode
                     ? syncStatus === 'offline'
                       ? 'bg-[#C85A32]/15 text-[#C85A32]'
@@ -1813,7 +1834,6 @@ export default function App() {
                   'Demo (Local)'
                 )}
               </span>
-            </div>
           </div>
 
           <nav
@@ -2630,8 +2650,10 @@ export default function App() {
             <div className="w-10 h-1 rounded-full bg-[#1B4332]/20 mx-auto -mt-1 sm:hidden" aria-hidden="true" />
             <div className="flex items-center justify-between">
               <div>
-                <p className="text-[11px] font-semibold uppercase tracking-widest text-[#C85A32]">Field Guide</p>
-                <h3 id="more-menu-title" className="font-serif text-2xl font-bold text-[#1B4332]">
+                <p className="text-[11px] font-semibold uppercase tracking-widest text-[#C85A32] flex items-center gap-1.5">
+                  <Roam50Mark size={18} tone="default" simplified /> Field Guide
+                </p>
+                <h3 id="more-menu-title" className="font-serif text-2xl font-bold text-[#1B4332] mt-0.5">
                   More Destinations & Tools
                 </h3>
               </div>
