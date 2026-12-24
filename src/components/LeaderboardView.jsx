@@ -2,7 +2,7 @@ import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react'
 import {
   Trophy,
   Users,
-  Map,
+  Map as MapIcon,
   Trees,
   Building2,
   Search,
@@ -45,13 +45,13 @@ import { Roam50Mark } from './Roam50Logo';
 
 const METRIC_TABS = [
   { id: 'combined', label: 'All-Around', icon: Award },
-  { id: 'states', label: '50 States', icon: Map },
+  { id: 'states', label: '50 States', icon: MapIcon },
   { id: 'parks', label: '63 Parks', icon: Trees },
   { id: 'cities', label: '50 Cities', icon: Building2 },
 ];
 
 const COMPARE_CATEGORY_TABS = [
-  { id: 'states', label: 'States', icon: Map },
+  { id: 'states', label: 'States', icon: MapIcon },
   { id: 'parks', label: 'Parks', icon: Trees },
   { id: 'cities', label: 'Cities', icon: Building2 },
 ];

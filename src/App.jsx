@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback, lazy, Suspense } from 'react';
 import {
-  Map,
+  Map as MapIcon,
   Trees,
   Sparkles,
   User,
@@ -86,7 +86,7 @@ const DEFAULT_DATA = {
 const POINTS_OPTIONS = ['Chase UR', 'Capital One', 'Amex MR', 'Delta SkyMiles', 'Marriott Bonvoy'];
 
 const PRIMARY_TABS = [
-  { id: 'states', label: '50 States', shortLabel: 'States', icon: Map },
+  { id: 'states', label: '50 States', shortLabel: 'States', icon: MapIcon },
   { id: 'parks', label: '63 Parks', shortLabel: 'Parks', icon: Trees },
   { id: 'leaderboard', label: 'Explorers', shortLabel: 'Explorers', icon: Trophy },
 ];
