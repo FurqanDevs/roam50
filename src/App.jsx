@@ -31,6 +31,7 @@ import {
   Lock,
   Eye,
   EyeOff,
+  MessageSquarePlus,
 } from 'lucide-react';
 import { US_STATES } from './data/statesData';
 import { NATIONAL_PARKS } from './data/parksData';
@@ -54,6 +55,8 @@ import {
 } from './lib/supabase';
 import BulkSelectToolbar from './components/BulkSelectToolbar';
 import Roam50Logo, { Roam50Mark } from './components/Roam50Logo';
+import FeedbackModal from './components/FeedbackModal';
+import { INITIAL_FEEDBACK_DRAFT } from './lib/feedbackContext';
 import { useDialogModal } from './hooks/useDialogModal';
 
 const LeaderboardView = lazy(() => import('./components/LeaderboardView'));
@@ -410,6 +413,8 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState('states');
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [feedbackDraft, setFeedbackDraft] = useState(INITIAL_FEEDBACK_DRAFT);
 
   const [data, setData] = useState(() => (user?.email ? loadAccountData(user.email) : DEFAULT_DATA));
   const [directoryAccounts, setDirectoryAccounts] = useState(loadDirectoryAccounts);
@@ -454,6 +459,10 @@ export default function App() {
   const stateCloseRef = useRef(null);
   const moreDialogRef = useRef(null);
   const moreMenuCloseRef = useRef(null);
+  const desktopMoreBtnRef = useRef(null);
+  const mobileMoreBtnRef = useRef(null);
+  const profileFeedbackBtnRef = useRef(null);
+  const feedbackFallbackFocusRef = useRef(null);
 
   const isCloudMode = user?.mode === 'cloud' && Boolean(user?.id) && isSupabaseConfigured;
 
@@ -589,6 +598,10 @@ export default function App() {
         setSyncStatus('idle');
         setCloudExplorers([]);
         setPasswordRecoveryMode(false);
+        if (userRef.current?.mode !== 'demo') {
+          setFeedbackOpen(false);
+          setFeedbackDraft(INITIAL_FEEDBACK_DRAFT);
+        }
         setUser((prev) => (prev?.mode === 'demo' ? prev : null));
       }
       setAuthLoading(false);
@@ -925,9 +938,40 @@ export default function App() {
   }, [selectedState, stateNoteDraft, commitStateNotes]);
 
   const closeMoreMenu = useCallback(() => setMoreMenuOpen(false), []);
+  const closeFeedbackModal = useCallback(() => setFeedbackOpen(false), []);
+  const resetFeedbackDraft = useCallback(() => setFeedbackDraft(INITIAL_FEEDBACK_DRAFT), []);
+
+  const openFeedbackModal = useCallback((source = 'more') => {
+    if (source === 'profile') {
+      feedbackFallbackFocusRef.current = profileFeedbackBtnRef.current;
+    } else {
+      const desktopVisible =
+        desktopMoreBtnRef.current && desktopMoreBtnRef.current.offsetParent !== null;
+      feedbackFallbackFocusRef.current = desktopVisible
+        ? desktopMoreBtnRef.current
+        : mobileMoreBtnRef.current;
+    }
+    setMoreMenuOpen(false);
+    setFeedbackOpen(true);
+  }, []);
+
+  const handleFeedbackSuccess = useCallback(
+    (category) => {
+      if (category === 'bug') {
+        showToast('Thanks for the bug report—we’ll take a look!');
+      } else if (category === 'idea') {
+        showToast('Thanks for the idea—added to our Roam50 field notes!');
+      } else if (category === 'data') {
+        showToast('Thanks for the data tip—we’ll verify and update it!');
+      } else {
+        showToast('Thanks for sharing your feedback!');
+      }
+    },
+    [showToast]
+  );
 
   useDialogModal({
-    isOpen: Boolean(selectedState) && !moreMenuOpen,
+    isOpen: Boolean(selectedState) && !moreMenuOpen && !feedbackOpen,
     onClose: closeStateDrawer,
     dialogRef: stateDialogRef,
     initialFocusRef: stateCloseRef,
@@ -1292,6 +1336,8 @@ export default function App() {
     setData(DEFAULT_DATA);
     setSelectedState(null);
     setMoreMenuOpen(false);
+    setFeedbackOpen(false);
+    setFeedbackDraft(INITIAL_FEEDBACK_DRAFT);
     setStateMultiSelect(false);
     setSelectedStateCodes(new Set());
     setParkMultiSelect(false);
@@ -2446,6 +2492,7 @@ export default function App() {
               );
             })}
             <button
+              ref={desktopMoreBtnRef}
               type="button"
               aria-expanded={moreMenuOpen}
               aria-haspopup="dialog"
@@ -3102,7 +3149,7 @@ export default function App() {
 
         {/* PROFILE TAB */}
         {activeTab === 'profile' && (
-          <div className="max-w-2xl">
+          <div className="max-w-2xl space-y-4">
             <section className="bg-white rounded-3xl p-6 border border-[#1B4332]/10 space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <div>
@@ -3324,6 +3371,34 @@ export default function App() {
                 </label>
               </div>
             </section>
+
+            <section
+              aria-labelledby="profile-feedback-heading"
+              className="bg-white rounded-3xl p-5 border border-[#1B4332]/10 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+            >
+              <div className="flex items-start gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/10 text-[#C85A32] flex items-center justify-center shrink-0 mt-0.5">
+                  <MessageSquarePlus className="w-5 h-5" aria-hidden="true" />
+                </div>
+                <div className="min-w-0">
+                  <h3 id="profile-feedback-heading" className="font-serif text-lg font-bold text-[#1B4332]">
+                    Send Feedback
+                  </h3>
+                  <p className="text-xs text-[#1F2933]/70 mt-0.5 leading-relaxed">
+                    Spot a bug, wrong park or city fact, or an idea for Roam50? Drop us a quick note.
+                  </p>
+                </div>
+              </div>
+              <button
+                ref={profileFeedbackBtnRef}
+                type="button"
+                onClick={() => openFeedbackModal('profile')}
+                className="w-full sm:w-auto min-h-[44px] px-4 py-2.5 rounded-xl bg-[#FAF8F5] hover:border-[#C85A32] border border-[#1B4332]/15 text-[#1B4332] text-xs font-semibold flex items-center justify-center gap-2 shrink-0 transition focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
+              >
+                <MessageSquarePlus className="w-4 h-4 text-[#C85A32]" aria-hidden="true" />
+                Share Feedback
+              </button>
+            </section>
           </div>
         )}
       </main>
@@ -3469,6 +3544,25 @@ export default function App() {
                 </div>
                 <ChevronRight className="w-4 h-4 opacity-70 shrink-0" aria-hidden="true" />
               </button>
+
+              <button
+                type="button"
+                onClick={() => openFeedbackModal('more')}
+                className="w-full min-h-[44px] text-left p-4 rounded-2xl border transition flex items-center justify-between gap-3 bg-[#FAF8F5] hover:border-[#C85A32] border-[#1B4332]/10 text-[#1B4332] focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 bg-white text-[#C85A32]">
+                    <MessageSquarePlus className="w-5 h-5" aria-hidden="true" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-serif font-bold text-base">Send Feedback</div>
+                    <div className="text-xs text-[#1F2933]/70">
+                      Report a bug, suggest an idea, or flag a data fix
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 opacity-70 shrink-0" aria-hidden="true" />
+              </button>
             </div>
           </div>
         </div>
@@ -3554,6 +3648,23 @@ export default function App() {
         </div>
       )}
 
+      {/* Feedback Modal (Statically imported for instant 100% offline-ready drafting) */}
+      {feedbackOpen && (
+        <FeedbackModal
+          isOpen={feedbackOpen}
+          onClose={closeFeedbackModal}
+          onSuccess={handleFeedbackSuccess}
+          activeTab={activeTab}
+          isCloudMode={isCloudMode}
+          syncStatus={syncStatus}
+          userEmail={user?.email || null}
+          draft={feedbackDraft}
+          onDraftChange={setFeedbackDraft}
+          onResetDraft={resetFeedbackDraft}
+          fallbackFocusRef={feedbackFallbackFocusRef}
+        />
+      )}
+
       {/* Toast (Top on mobile while bulk bar is open so it never overlaps multi-row bulk controls) */}
       {toast && (
         <div
@@ -3601,6 +3712,7 @@ export default function App() {
             );
           })}
           <button
+            ref={mobileMoreBtnRef}
             type="button"
             aria-expanded={moreMenuOpen}
             aria-haspopup="dialog"

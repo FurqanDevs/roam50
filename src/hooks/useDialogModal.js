@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 
 const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([type="hidden"]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
 
 let activeScrollLocks = 0;
 let savedBodyOverflow = '';
@@ -25,15 +25,30 @@ function releaseScrollLock() {
  * Shared accessible modal behavior: ref-counted body scroll lock, Escape to close,
  * Tab focus trapping inside dialogRef, initial focus, and safe focus restoration.
  */
-export function useDialogModal({ isOpen, onClose, dialogRef, initialFocusRef, fallbackFocusRef }) {
+export function useDialogModal({
+  isOpen,
+  onClose,
+  dialogRef,
+  initialFocusRef,
+  fallbackFocusRef,
+  preventEscape = false,
+}) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const preventEscapeRef = useRef(Boolean(preventEscape));
+  preventEscapeRef.current = Boolean(preventEscape);
   const previouslyFocusedRef = useRef(null);
 
   useEffect(() => {
     if (!isOpen) return undefined;
 
-    previouslyFocusedRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const active = document.activeElement;
+    previouslyFocusedRef.current =
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      active !== document.documentElement
+        ? active
+        : null;
     acquireScrollLock();
 
     const target = initialFocusRef?.current || dialogRef?.current;
@@ -44,7 +59,9 @@ export function useDialogModal({ isOpen, onClose, dialogRef, initialFocusRef, fa
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
-        onCloseRef.current?.();
+        if (!preventEscapeRef.current) {
+          onCloseRef.current?.();
+        }
         return;
       }
 
@@ -70,9 +87,18 @@ export function useDialogModal({ isOpen, onClose, dialogRef, initialFocusRef, fa
       window.removeEventListener('keydown', handleKeyDown, true);
       releaseScrollLock();
       const prev = previouslyFocusedRef.current;
-      if (prev && prev.isConnected && typeof prev.focus === 'function') {
+      if (
+        prev &&
+        prev !== document.body &&
+        prev !== document.documentElement &&
+        prev.isConnected &&
+        typeof prev.focus === 'function'
+      ) {
         prev.focus();
-      } else if (fallbackFocusRef?.current?.isConnected) {
+      } else if (
+        fallbackFocusRef?.current?.isConnected &&
+        typeof fallbackFocusRef.current.focus === 'function'
+      ) {
         fallbackFocusRef.current.focus();
       }
       previouslyFocusedRef.current = null;

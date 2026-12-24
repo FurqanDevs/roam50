@@ -16,7 +16,7 @@
   }
 
   .pb-modal-safe {
-    padding-bottom: max(1.5rem, env(safe-area-inset-bottom, 0px));
+    padding-bottom: calc(1.5rem + env(safe-area-inset-bottom, 0px));
   }
 
   .bottom-above-nav {

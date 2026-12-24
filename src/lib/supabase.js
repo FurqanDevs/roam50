@@ -7,6 +7,16 @@ import {
   sanitizeCityIds,
   sanitizeExplorerProfile,
 } from '../data/communityData';
+import {
+  FEEDBACK_CATEGORIES,
+  FEEDBACK_APP_AREAS,
+  FEEDBACK_MIN_MESSAGE_LENGTH,
+  FEEDBACK_MAX_MESSAGE_LENGTH,
+  FEEDBACK_MAX_EMAIL_LENGTH,
+  FEEDBACK_EMAIL_REGEX,
+  countCodePoints,
+  getFeedbackContext,
+} from './feedbackContext';
 
 const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim();
 const supabasePublishableKey = (
@@ -425,4 +435,292 @@ export function subscribeToExplorersRealtime(onUpsert, onRemove) {
   return () => {
     supabase.removeChannel(channel);
   };
+}
+
+const FEEDBACK_COOLDOWN_KEY = 'roam50_feedback_last_sent_at';
+const FEEDBACK_COOLDOWN_MS = 20_000;
+const FEEDBACK_TIMEOUT_MS = 12_000;
+const VALID_FEEDBACK_CATEGORIES = new Set(FEEDBACK_CATEGORIES);
+const VALID_FEEDBACK_APP_AREAS = new Set(FEEDBACK_APP_AREAS);
+const VALID_VIEWPORT_CATEGORIES = new Set(['mobile', 'tablet', 'desktop']);
+const VALID_BROWSER_FAMILIES = new Set(['Safari', 'Chrome', 'Firefox', 'Edge', 'Other']);
+
+export async function submitUserFeedback({
+  category,
+  appArea,
+  message,
+  allowContact = false,
+  replyEmail = '',
+  honeypot = '',
+  website = '',
+  context = {},
+} = {}) {
+  // 1. Honeypot short-circuit (never hits network or cooldown storage)
+  const trapValue = (typeof honeypot === 'string' && honeypot) || (typeof website === 'string' && website) || '';
+  if (trapValue.trim().length > 0) {
+    return { ok: true, silentlyIgnored: true };
+  }
+
+  // 2. Offline check
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {
+      ok: false,
+      code: 'OFFLINE',
+      message: 'You appear to be offline. Your draft is safe here—reconnect and tap Try Again.',
+    };
+  }
+
+  // 3. Supabase configuration check
+  if (!isSupabaseConfigured || !supabase) {
+    return {
+      ok: false,
+      code: 'NOT_CONFIGURED',
+      message: 'Feedback submission is unavailable in this local build. Your draft is preserved.',
+    };
+  }
+
+  // 4. Client-side validation matching DB CHECK constraints
+  if (!VALID_FEEDBACK_CATEGORIES.has(category)) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      field: 'category',
+      message: 'Please choose a feedback category.',
+    };
+  }
+
+  if (!VALID_FEEDBACK_APP_AREAS.has(appArea)) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      field: 'appArea',
+      message: 'Please choose an app area.',
+    };
+  }
+
+  const trimmedMessage = typeof message === 'string' ? message.trim() : '';
+  const trimmedCodePoints = countCodePoints(trimmedMessage);
+  if (trimmedCodePoints < FEEDBACK_MIN_MESSAGE_LENGTH) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      field: 'message',
+      message: `Please write at least ${FEEDBACK_MIN_MESSAGE_LENGTH} characters so we have enough detail.`,
+    };
+  }
+  if (trimmedCodePoints > FEEDBACK_MAX_MESSAGE_LENGTH) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      field: 'message',
+      message: `Feedback must be ${FEEDBACK_MAX_MESSAGE_LENGTH.toLocaleString()} characters or fewer.`,
+    };
+  }
+
+  const normalizedAllowContact = Boolean(allowContact);
+  const normalizedEmail =
+    normalizedAllowContact && typeof replyEmail === 'string'
+      ? replyEmail.trim().toLowerCase()
+      : '';
+
+  const safeContext = getFeedbackContext({
+    currentTab: context?.current_tab ?? appArea,
+    authMode: context?.auth_mode,
+    syncStatus: context?.sync_status,
+  });
+
+  if (normalizedAllowContact && safeContext.auth_mode === 'demo' && !normalizedEmail) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      field: 'replyEmail',
+      message: 'Enter an email address if you want a follow-up, or leave it blank to send anonymously.',
+    };
+  }
+
+  if (normalizedAllowContact && normalizedEmail) {
+    if (normalizedEmail.length > FEEDBACK_MAX_EMAIL_LENGTH || !FEEDBACK_EMAIL_REGEX.test(normalizedEmail)) {
+      return {
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        field: 'replyEmail',
+        message: 'Please enter a valid email address.',
+      };
+    }
+  }
+
+  // 5. 20-second localStorage cooldown (UX guard only; DB trigger enforces real rate limits)
+  const nowMs = Date.now();
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const lastSentRaw = window.localStorage.getItem(FEEDBACK_COOLDOWN_KEY);
+      const lastSentMs = lastSentRaw ? Number(lastSentRaw) : 0;
+      if (Number.isFinite(lastSentMs) && lastSentMs > 0 && nowMs - lastSentMs < FEEDBACK_COOLDOWN_MS) {
+        const retryAfterSec = Math.max(
+          1,
+          Math.ceil((FEEDBACK_COOLDOWN_MS - (nowMs - lastSentMs)) / 1000)
+        );
+        return {
+          ok: false,
+          code: 'COOLDOWN',
+          retryAfterSec,
+          message: `Please wait ${retryAfterSec}s before sending another note. Your draft is safe here.`,
+        };
+      }
+    }
+  } catch {
+    // Ignore localStorage access errors
+  }
+
+  // 6. Insert ONLY the 13 granted columns, with NO .select() (write-only RLS)
+  const appVersion =
+    typeof context?.app_version === 'string' && context.app_version.trim().length > 0
+      ? context.app_version
+          .trim()
+          .replace(/[^0-9A-Za-z._+-]/g, '')
+          .slice(0, 40) || safeContext.app_version
+      : safeContext.app_version;
+
+  const row = {
+    category,
+    app_area: appArea,
+    message: trimmedMessage,
+    allow_contact: normalizedAllowContact,
+    reply_email: normalizedAllowContact && normalizedEmail ? normalizedEmail : null,
+    current_tab: safeContext.current_tab,
+    app_version: appVersion,
+    viewport_category: VALID_VIEWPORT_CATEGORIES.has(context?.viewport_category)
+      ? context.viewport_category
+      : safeContext.viewport_category,
+    browser_family: VALID_BROWSER_FAMILIES.has(context?.browser_family)
+      ? context.browser_family
+      : safeContext.browser_family,
+    is_standalone_pwa:
+      typeof context?.is_standalone_pwa === 'boolean'
+        ? context.is_standalone_pwa
+        : safeContext.is_standalone_pwa,
+    auth_mode: safeContext.auth_mode,
+    sync_status: safeContext.sync_status,
+    is_online:
+      typeof context?.is_online === 'boolean' ? context.is_online : safeContext.is_online,
+  };
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timeoutId = null;
+
+  try {
+    const insertQuery = controller
+      ? supabase.from('user_feedback').insert(row).abortSignal(controller.signal)
+      : supabase.from('user_feedback').insert(row);
+
+    const timeoutPromise = new Promise((_, reject) => {
+      timeoutId = setTimeout(() => {
+        try {
+          controller?.abort();
+        } catch {
+          // ignore abort errors
+        }
+        const abortErr = new Error('FEEDBACK_TIMEOUT');
+        abortErr.name = 'AbortError';
+        reject(abortErr);
+      }, FEEDBACK_TIMEOUT_MS);
+    });
+
+    const { error } = await Promise.race([insertQuery, timeoutPromise]);
+
+    if (error) {
+      const errCode = error.code || '';
+      const errMsg = String(error.message || '');
+
+      if (error.name === 'AbortError' || /abort|timed out|timeout/i.test(errMsg)) {
+        return {
+          ok: false,
+          code: 'TIMEOUT',
+          message: 'This is taking longer than expected. Your draft is safe—check your connection and tap Try Again.',
+        };
+      }
+
+      if (errCode === 'P0429' || errMsg.includes('RATE_LIMITED')) {
+        return {
+          ok: false,
+          code: 'RATE_LIMITED',
+          message: 'You’ve sent a few notes recently—please wait a bit before sending another. Your draft is still here.',
+        };
+      }
+
+      if (errCode === '23514') {
+        if (errMsg.includes('user_feedback_reply_email_chk')) {
+          return {
+            ok: false,
+            code: 'VALIDATION_ERROR',
+            field: 'replyEmail',
+            message: 'Please enter a valid email address, or leave it blank to send anonymously.',
+          };
+        }
+        if (errMsg.includes('user_feedback_message_check')) {
+          return {
+            ok: false,
+            code: 'VALIDATION_ERROR',
+            field: 'message',
+            message: `Feedback must be between ${FEEDBACK_MIN_MESSAGE_LENGTH} and ${FEEDBACK_MAX_MESSAGE_LENGTH.toLocaleString()} characters.`,
+          };
+        }
+        return {
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'Please review your feedback details and try again.',
+        };
+      }
+
+      if (/failed to fetch|networkerror|load failed|fetch failed/i.test(errMsg)) {
+        return {
+          ok: false,
+          code: 'NETWORK_ERROR',
+          message: 'Could not reach Roam50 right now. Check your connection and tap Try Again.',
+        };
+      }
+
+      return {
+        ok: false,
+        code: 'SUBMIT_ERROR',
+        message: 'Could not send feedback right now. Your draft is safe—please try again in a moment.',
+      };
+    }
+
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(FEEDBACK_COOLDOWN_KEY, String(Date.now()));
+      }
+    } catch {
+      // Ignore localStorage write errors
+    }
+
+    return { ok: true };
+  } catch (err) {
+    const errMsg = String(err?.message || '');
+    if (err?.name === 'AbortError' || errMsg === 'FEEDBACK_TIMEOUT' || /abort|timed out|timeout/i.test(errMsg)) {
+      return {
+        ok: false,
+        code: 'TIMEOUT',
+        message: 'This is taking longer than expected. Your draft is safe—check your connection and tap Try Again.',
+      };
+    }
+    if (
+      err instanceof TypeError ||
+      /failed to fetch|networkerror|load failed|fetch failed/i.test(errMsg)
+    ) {
+      return {
+        ok: false,
+        code: 'NETWORK_ERROR',
+        message: 'Could not reach Roam50 right now. Check your connection and tap Try Again.',
+      };
+    }
+    return {
+      ok: false,
+      code: 'SUBMIT_ERROR',
+      message: 'Could not send feedback right now. Your draft is safe—please try again in a moment.',
+    };
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+  }
 }
