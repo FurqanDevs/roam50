@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback, lazy, Suspense } from 'react';
 import {
   Map,
   Trees,
@@ -18,18 +18,29 @@ import {
   Search,
   Bookmark,
   Trophy,
+  Menu,
+  Building2,
+  Square,
+  CheckSquare,
+  ChevronRight,
+  Trash2,
 } from 'lucide-react';
-import { US_STATES, REMAINING_11_CODES } from './data/statesData';
+import { US_STATES } from './data/statesData';
 import { NATIONAL_PARKS } from './data/parksData';
+import { TOP_50_CITIES } from './data/citiesData';
 import {
-  SEED_COMMUNITY_PROFILES,
   VALID_STATE_CODES,
   VALID_PARK_IDS,
+  VALID_CITY_IDS,
   normalizeHandle,
   normalizeAirport,
   sanitizeExplorerProfile,
 } from './data/communityData';
-import LeaderboardView from './components/LeaderboardView';
+import BulkSelectToolbar from './components/BulkSelectToolbar';
+import { useDialogModal } from './hooks/useDialogModal';
+
+const LeaderboardView = lazy(() => import('./components/LeaderboardView'));
+const CitiesView = lazy(() => import('./components/CitiesView'));
 
 const LEGACY_STORAGE_KEY = 'roam50_user_data_v1';
 const LEGACY_MIGRATED_KEY = 'roam50_legacy_migrated_v1';
@@ -37,15 +48,20 @@ const DIRECTORY_KEY = 'roam50_accounts_directory_v1';
 const AUTH_USER_KEY = 'roam50_auth_user';
 
 const EMPTY_ARRAY = [];
+const EMPTY_OBJECT = {};
+const STATE_ITEM_LABEL = { singular: 'state', plural: 'states' };
+const PARK_ITEM_LABEL = { singular: 'park', plural: 'parks' };
+const VALID_STATE_STATUSES = new Set(['visited', 'next', 'remaining']);
 
 const DEFAULT_DATA = {
   states: {}, // { [code]: { status: 'visited' | 'next' | 'remaining', notes: '' } }
   parks: {}, // { [id]: { visited: boolean, date: '', notes: '' } }
+  cities: {}, // { [id]: { visited: boolean, notes: '' } }
   savedBriefs: [],
   profile: {
     name: '',
     handle: '',
-    homeAirport: 'TPA',
+    homeAirport: '',
     isPublic: true,
   },
   followingIds: [],
@@ -54,36 +70,34 @@ const DEFAULT_DATA = {
 
 const POINTS_OPTIONS = ['Chase UR', 'Capital One', 'Amex MR', 'Delta SkyMiles', 'Marriott Bonvoy'];
 
-const DESKTOP_TABS = [
-  { id: 'states', label: '50 States', icon: Map },
-  { id: 'parks', label: '63 Parks', icon: Trees },
-  { id: 'leaderboard', label: 'Explorers', icon: Trophy },
-  { id: 'optimizer', label: 'Trip Optimizer', icon: Sparkles },
-  { id: 'profile', label: 'Profile', icon: User },
+const PRIMARY_TABS = [
+  { id: 'states', label: '50 States', shortLabel: 'States', icon: Map },
+  { id: 'parks', label: '63 Parks', shortLabel: 'Parks', icon: Trees },
+  { id: 'leaderboard', label: 'Explorers', shortLabel: 'Explorers', icon: Trophy },
 ];
 
-const MOBILE_TABS = [
-  { id: 'states', label: 'States', icon: Map },
-  { id: 'parks', label: 'Parks', icon: Trees },
-  { id: 'leaderboard', label: 'Explorers', icon: Trophy },
-  { id: 'optimizer', label: 'Plan', icon: Sparkles },
-  { id: 'profile', label: 'Profile', icon: User },
+const MORE_TAB_IDS = new Set(['cities', 'optimizer', 'profile']);
+
+const STATE_STATUS_OPTIONS = [
+  { id: 'visited', label: 'Visited', activeClass: 'bg-[#1B4332] text-white border-[#1B4332]' },
+  { id: 'next', label: 'Next Up', activeClass: 'bg-[#C85A32] text-white border-[#C85A32]' },
+  { id: 'remaining', label: 'Remaining', activeClass: 'bg-[#1B4332]/15 text-[#1B4332] border-[#1B4332]' },
 ];
 
-const STATE_FILTERS = [
-  { id: 'all', label: 'All (50)' },
-  { id: 'remaining', label: 'Remaining' },
-  { id: 'nonstop', label: 'Remaining + TPA/PIE Nonstop' },
-  { id: 'next', label: 'Next Up' },
-  { id: 'visited', label: 'Visited' },
-];
+// O(50) precomputed 8x12 cartogram grid
+const CARTOGRAM_GRID = (() => {
+  const grid = Array(8 * 12).fill(null);
+  for (let i = 0; i < US_STATES.length; i++) {
+    const s = US_STATES[i];
+    grid[s.row * 12 + s.col] = s;
+  }
+  return grid;
+})();
 
-// Precompute static 8x12 cartogram grid once (avoids 96x50 linear scans per render)
-const CARTOGRAM_GRID = Array.from({ length: 8 * 12 }, (_, idx) => {
-  const r = Math.floor(idx / 12);
-  const c = idx % 12;
-  return US_STATES.find((s) => s.row === r && s.col === c) || null;
-});
+// Precomputed lowercase search index for National Parks
+const PARK_SEARCH_INDEX = new Map(
+  NATIONAL_PARKS.map((p) => [p.id, `${p.name} ${p.state} ${p.region}`.toLowerCase()])
+);
 
 function defaultNameFromEmail(email) {
   const local = (email || 'Explorer').split('@')[0];
@@ -109,6 +123,45 @@ function accountStorageKey(email) {
   return `roam50_acct_${normalizeEmail(email) || 'guest'}`;
 }
 
+function sanitizeBrief(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const id =
+    typeof raw.id === 'number' && Number.isFinite(raw.id)
+      ? raw.id
+      : typeof raw.id === 'string' && raw.id.trim()
+      ? raw.id.trim().slice(0, 48)
+      : null;
+  const stateName = typeof raw.stateName === 'string' ? raw.stateName.trim().slice(0, 60) : '';
+  if (id === null || !stateName) return null;
+  const stateCode =
+    typeof raw.stateCode === 'string' && VALID_STATE_CODES.has(raw.stateCode.trim().toUpperCase())
+      ? raw.stateCode.trim().toUpperCase()
+      : '';
+  return {
+    id,
+    stateCode,
+    stateName,
+    days: typeof raw.days === 'string' || typeof raw.days === 'number' ? String(raw.days).slice(0, 8) : '3',
+    flight: typeof raw.flight === 'string' ? raw.flight.slice(0, 500) : '',
+    window: typeof raw.window === 'string' ? raw.window.slice(0, 80) : '',
+    hike: typeof raw.hike === 'string' ? raw.hike.slice(0, 120) : '',
+    pointsStrategy: typeof raw.pointsStrategy === 'string' ? raw.pointsStrategy.slice(0, 500) : '',
+    coffeeAndDining: typeof raw.coffeeAndDining === 'string' ? raw.coffeeAndDining.slice(0, 500) : '',
+  };
+}
+
+function hasRecognizedBackupKey(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  return (
+    (raw.states && typeof raw.states === 'object' && !Array.isArray(raw.states)) ||
+    (raw.parks && typeof raw.parks === 'object' && !Array.isArray(raw.parks)) ||
+    (raw.cities && typeof raw.cities === 'object' && !Array.isArray(raw.cities)) ||
+    (raw.profile && typeof raw.profile === 'object' && !Array.isArray(raw.profile)) ||
+    Array.isArray(raw.savedBriefs) ||
+    Array.isArray(raw.importedFriends)
+  );
+}
+
 function sanitizeAccountData(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return null;
@@ -118,7 +171,7 @@ function sanitizeAccountData(raw) {
   if (raw.states && typeof raw.states === 'object' && !Array.isArray(raw.states)) {
     for (const [code, val] of Object.entries(raw.states)) {
       if (!VALID_STATE_CODES.has(code) || !val || typeof val !== 'object') continue;
-      const status = ['visited', 'next', 'remaining'].includes(val.status) ? val.status : 'remaining';
+      const status = VALID_STATE_STATUSES.has(val.status) ? val.status : 'remaining';
       cleanStates[code] = {
         status,
         notes: typeof val.notes === 'string' ? val.notes.slice(0, 2000) : '',
@@ -138,6 +191,17 @@ function sanitizeAccountData(raw) {
     }
   }
 
+  const cleanCities = {};
+  if (raw.cities && typeof raw.cities === 'object' && !Array.isArray(raw.cities)) {
+    for (const [id, val] of Object.entries(raw.cities)) {
+      if (!VALID_CITY_IDS.has(id) || !val || typeof val !== 'object') continue;
+      cleanCities[id] = {
+        visited: Boolean(val.visited),
+        notes: typeof val.notes === 'string' ? val.notes.slice(0, 1000) : '',
+      };
+    }
+  }
+
   const rawProfile = raw.profile && typeof raw.profile === 'object' && !Array.isArray(raw.profile) ? raw.profile : {};
   const cleanProfile = {
     name: typeof rawProfile.name === 'string' ? rawProfile.name.slice(0, 40) : '',
@@ -145,12 +209,12 @@ function sanitizeAccountData(raw) {
     homeAirport:
       typeof rawProfile.homeAirport === 'string'
         ? rawProfile.homeAirport.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5)
-        : 'TPA',
+        : '',
     isPublic: rawProfile.isPublic !== false,
   };
 
   const cleanFollowing = Array.isArray(raw.followingIds)
-    ? [...new Set(raw.followingIds.filter((id) => typeof id === 'string' && id.trim()))]
+    ? [...new Set(raw.followingIds.filter((id) => typeof id === 'string' && id.trim() && !id.startsWith('seed_')))]
     : [];
 
   const cleanFriends = [];
@@ -158,20 +222,29 @@ function sanitizeAccountData(raw) {
   if (Array.isArray(raw.importedFriends)) {
     for (let i = 0; i < raw.importedFriends.length; i++) {
       const friend = sanitizeExplorerProfile({ ...raw.importedFriends[i], isImportedFriend: true });
-      if (friend && !seenFriendIds.has(friend.id)) {
+      if (friend && !friend.id.startsWith('seed_') && !seenFriendIds.has(friend.id)) {
         seenFriendIds.add(friend.id);
         cleanFriends.push(friend);
       }
     }
   }
 
-  const cleanBriefs = Array.isArray(raw.savedBriefs)
-    ? raw.savedBriefs.filter((b) => b && typeof b === 'object' && !Array.isArray(b)).slice(0, 50)
-    : [];
+  const cleanBriefs = [];
+  const seenBriefIds = new Set();
+  if (Array.isArray(raw.savedBriefs)) {
+    for (let i = 0; i < raw.savedBriefs.length && cleanBriefs.length < 50; i++) {
+      const brief = sanitizeBrief(raw.savedBriefs[i]);
+      if (brief && !seenBriefIds.has(brief.id)) {
+        seenBriefIds.add(brief.id);
+        cleanBriefs.push(brief);
+      }
+    }
+  }
 
   return {
     states: cleanStates,
     parks: cleanParks,
+    cities: cleanCities,
     savedBriefs: cleanBriefs,
     profile: cleanProfile,
     followingIds: cleanFollowing,
@@ -190,7 +263,6 @@ function loadAccountData(email) {
       if (sanitized) return sanitized;
     }
 
-    // One-time legacy migration only for the very first account after upgrading
     const alreadyMigrated = localStorage.getItem(LEGACY_MIGRATED_KEY);
     if (!alreadyMigrated) {
       const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
@@ -228,34 +300,34 @@ function loadDirectoryAccounts() {
   }
 }
 
-function areDirectoryEntriesEqual(a, b) {
-  if (!a || !b) return false;
-  if (
-    a.id !== b.id ||
-    a.name !== b.name ||
-    a.handle !== b.handle ||
-    a.homeAirport !== b.homeAirport ||
-    a.isPublic !== b.isPublic ||
-    a.visitedStates.length !== b.visitedStates.length ||
-    a.visitedParks.length !== b.visitedParks.length
-  ) {
-    return false;
-  }
-  for (let i = 0; i < a.visitedStates.length; i++) {
-    if (a.visitedStates[i] !== b.visitedStates[i]) return false;
-  }
-  for (let i = 0; i < a.visitedParks.length; i++) {
-    if (a.visitedParks[i] !== b.visitedParks[i]) return false;
+function areArraysEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
   }
   return true;
 }
 
-function ProgressRing({ value, total, color = '#C85A32', size = 34 }) {
+function areDirectoryEntriesEqual(a, b) {
+  if (!a || !b) return false;
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.handle === b.handle &&
+    a.homeAirport === b.homeAirport &&
+    a.isPublic === b.isPublic &&
+    areArraysEqual(a.visitedStates, b.visitedStates) &&
+    areArraysEqual(a.visitedParks, b.visitedParks) &&
+    areArraysEqual(a.visitedCities || EMPTY_ARRAY, b.visitedCities || EMPTY_ARRAY)
+  );
+}
+
+function ProgressRing({ value, total, color = '#C85A32', size = 28 }) {
   const pct = total > 0 ? Math.min(1, value / total) : 0;
   const r = (size - 6) / 2;
   const c = 2 * Math.PI * r;
   return (
-    <svg width={size} height={size} className="-rotate-90" aria-hidden="true">
+    <svg width={size} height={size} className="-rotate-90 shrink-0" aria-hidden="true">
       <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="rgba(27,67,50,0.12)" strokeWidth="3.5" />
       <circle
         cx={size / 2}
@@ -288,39 +360,80 @@ export default function App() {
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [activeTab, setActiveTab] = useState('states');
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+
   const [data, setData] = useState(() => (user?.email ? loadAccountData(user.email) : DEFAULT_DATA));
   const [directoryAccounts, setDirectoryAccounts] = useState(loadDirectoryAccounts);
 
   const [selectedState, setSelectedState] = useState(null);
+  const [stateNoteDraft, setStateNoteDraft] = useState('');
   const [stateFilter, setStateFilter] = useState('all');
   const [parkSearch, setParkSearch] = useState('');
   const [parkFilter, setParkFilter] = useState('all');
-  const [undoSnapshot, setUndoSnapshot] = useState(null);
+
+  const [stateMultiSelect, setStateMultiSelect] = useState(false);
+  const [selectedStateCodes, setSelectedStateCodes] = useState(() => new Set());
+  const [parkMultiSelect, setParkMultiSelect] = useState(false);
+  const [selectedParkIds, setSelectedParkIds] = useState(() => new Set());
+  const [citiesBulkBarOpen, setCitiesBulkBarOpen] = useState(false);
+
+  // Granular Undo patch ({ kind: 'states' | 'parks' | 'cities' | 'friends' | 'full', ... })
+  const [undoPatch, setUndoPatch] = useState(null);
   const [toast, setToast] = useState(null);
 
-  // Optimizer state
-  const [optTarget, setOptTarget] = useState('AR');
+  const [optTarget, setOptTarget] = useState('CO');
   const [optDays, setOptDays] = useState('3');
   const [optPoints, setOptPoints] = useState(['Chase UR', 'Delta SkyMiles', 'Marriott Bonvoy']);
   const [generatedBrief, setGeneratedBrief] = useState(null);
 
+  // Live ref for stable callbacks without re-creating handlers on every data edit
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  const userEmailRef = useRef(user?.email || null);
+  userEmailRef.current = user?.email || null;
+
+  const lastSavedDataRef = useRef(data);
+  const lastSavedDirRef = useRef(directoryAccounts);
   const toastTimerRef = useRef(null);
+  const noteDebounceRef = useRef(null);
+  const stateDialogRef = useRef(null);
   const stateCloseRef = useRef(null);
+  const moreDialogRef = useRef(null);
+  const moreMenuCloseRef = useRef(null);
 
-  const visitedStateCodes = useMemo(
-    () => US_STATES.filter((s) => data.states[s.code]?.status === 'visited').map((s) => s.code),
-    [data.states]
-  );
+  // Single-pass derivations for States, Parks, Cities
+  const { visitedStateCodes, nextStateCodes, remainingStatesCount } = useMemo(() => {
+    const visited = [];
+    const next = [];
+    let remaining = 0;
+    for (let i = 0; i < US_STATES.length; i++) {
+      const code = US_STATES[i].code;
+      const st = data.states[code]?.status || 'remaining';
+      if (st === 'visited') visited.push(code);
+      else if (st === 'next') next.push(code);
+      else remaining++;
+    }
+    return { visitedStateCodes: visited, nextStateCodes: next, remainingStatesCount: remaining };
+  }, [data.states]);
 
-  const nextStateCodes = useMemo(
-    () => US_STATES.filter((s) => data.states[s.code]?.status === 'next').map((s) => s.code),
-    [data.states]
-  );
+  const visitedParkIds = useMemo(() => {
+    const ids = [];
+    for (let i = 0; i < NATIONAL_PARKS.length; i++) {
+      const id = NATIONAL_PARKS[i].id;
+      if (data.parks[id]?.visited) ids.push(id);
+    }
+    return ids;
+  }, [data.parks]);
 
-  const visitedParkIds = useMemo(
-    () => NATIONAL_PARKS.filter((p) => data.parks[p.id]?.visited).map((p) => p.id),
-    [data.parks]
-  );
+  const visitedCityIds = useMemo(() => {
+    const ids = [];
+    const citiesMap = data.cities || EMPTY_OBJECT;
+    for (let i = 0; i < TOP_50_CITIES.length; i++) {
+      const id = TOP_50_CITIES[i].id;
+      if (citiesMap[id]?.visited) ids.push(id);
+    }
+    return ids;
+  }, [data.cities]);
 
   const currentUserProfile = useMemo(() => {
     const email = user?.email || 'demo@roam50.furqan.one';
@@ -332,27 +445,49 @@ export default function App() {
       id: `acct_${email}`,
       name: displayName,
       handle,
-      homeAirport: normalizeAirport(data.profile?.homeAirport, 'TPA'),
+      homeAirport: normalizeAirport(data.profile?.homeAirport, ''),
       isPublic: data.profile?.isPublic !== false,
       avatarColor: '#C85A32',
       isCurrentUser: true,
       isLocalAccount: true,
       visitedStates: visitedStateCodes,
       visitedParks: visitedParkIds,
+      visitedCities: visitedCityIds,
     };
-  }, [user?.email, data.profile, visitedStateCodes, visitedParkIds]);
+  }, [user?.email, data.profile, visitedStateCodes, visitedParkIds, visitedCityIds]);
 
-  // Persist current account data strictly under its own key
+  // Debounced per-account persistence with pagehide flush (skips redundant mount/login write)
   useEffect(() => {
-    if (!user?.email) return;
-    try {
-      localStorage.setItem(accountStorageKey(user.email), JSON.stringify(data));
-    } catch {
-      // ignore storage errors
-    }
+    if (!user?.email) return undefined;
+    if (lastSavedDataRef.current === data) return undefined;
+
+    const email = user.email;
+    const timer = setTimeout(() => {
+      try {
+        localStorage.setItem(accountStorageKey(email), JSON.stringify(data));
+        lastSavedDataRef.current = data;
+      } catch {
+        // ignore storage errors
+      }
+    }, 250);
+
+    const flush = () => {
+      try {
+        localStorage.setItem(accountStorageKey(email), JSON.stringify(dataRef.current));
+        lastSavedDataRef.current = dataRef.current;
+      } catch {
+        // ignore storage errors
+      }
+    };
+
+    window.addEventListener('pagehide', flush);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('pagehide', flush);
+    };
   }, [data, user?.email]);
 
-  // Sync current account snapshot into in-memory directory only when changed (StrictMode-safe)
+  // Sync current account snapshot into in-memory directory only when changed
   useEffect(() => {
     if (!user?.email) return;
     const entry = {
@@ -365,6 +500,7 @@ export default function App() {
       isLocalAccount: true,
       visitedStates: currentUserProfile.visitedStates,
       visitedParks: currentUserProfile.visitedParks,
+      visitedCities: currentUserProfile.visitedCities,
     };
     setDirectoryAccounts((prev) => {
       if (areDirectoryEntriesEqual(prev[entry.id], entry)) return prev;
@@ -379,45 +515,95 @@ export default function App() {
     currentUserProfile.isPublic,
     currentUserProfile.visitedStates,
     currentUserProfile.visitedParks,
+    currentUserProfile.visitedCities,
   ]);
 
-  // Persist directory in its own effect (no side effects inside state updater)
+  // Debounced directory persistence (skips mount double-write)
   useEffect(() => {
-    try {
-      localStorage.setItem(DIRECTORY_KEY, JSON.stringify(directoryAccounts));
-    } catch {
-      // ignore storage errors
-    }
+    if (lastSavedDirRef.current === directoryAccounts) return undefined;
+    const timer = setTimeout(() => {
+      try {
+        localStorage.setItem(DIRECTORY_KEY, JSON.stringify(directoryAccounts));
+        lastSavedDirRef.current = directoryAccounts;
+      } catch {
+        // ignore storage errors
+      }
+    }, 250);
+    return () => clearTimeout(timer);
   }, [directoryAccounts]);
 
-  // Close State Detail Drawer on Escape & manage focus/scroll
+  // Keep State Detail Drawer note draft synced when opening a state
   useEffect(() => {
-    if (!selectedState) return undefined;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    stateCloseRef.current?.focus();
-
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape') setSelectedState(null);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.body.style.overflow = prevOverflow;
-      window.removeEventListener('keydown', onKeyDown);
-    };
+    if (selectedState) {
+      setStateNoteDraft(dataRef.current.states[selectedState.code]?.notes || '');
+    }
   }, [selectedState]);
 
-  // Cleanup timers on unmount
+  const commitStateNotes = useCallback((code, notes) => {
+    const trimmedNotes = notes.slice(0, 2000);
+    setData((prev) => {
+      const existing = prev.states[code];
+      if ((existing?.notes || '') === trimmedNotes) return prev;
+      return {
+        ...prev,
+        states: {
+          ...prev.states,
+          [code]: { status: existing?.status || 'remaining', notes: trimmedNotes },
+        },
+      };
+    });
+  }, []);
+
+  const closeStateDrawer = useCallback(() => {
+    if (noteDebounceRef.current) {
+      clearTimeout(noteDebounceRef.current);
+      noteDebounceRef.current = null;
+    }
+    if (selectedState) {
+      commitStateNotes(selectedState.code, stateNoteDraft);
+    }
+    setSelectedState(null);
+  }, [selectedState, stateNoteDraft, commitStateNotes]);
+
+  const closeMoreMenu = useCallback(() => setMoreMenuOpen(false), []);
+
+  useDialogModal({
+    isOpen: Boolean(selectedState) && !moreMenuOpen,
+    onClose: closeStateDrawer,
+    dialogRef: stateDialogRef,
+    initialFocusRef: stateCloseRef,
+  });
+
+  useDialogModal({
+    isOpen: moreMenuOpen,
+    onClose: closeMoreMenu,
+    dialogRef: moreDialogRef,
+    initialFocusRef: moreMenuCloseRef,
+  });
+
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (noteDebounceRef.current) clearTimeout(noteDebounceRef.current);
     };
   }, []);
 
   const showToast = useCallback((message, withUndo = false) => {
     setToast({ message, withUndo });
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToast(null), 5000);
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null);
+      setUndoPatch(null);
+    }, withUndo ? 7000 : 5000);
+  }, []);
+
+  const navigateToTab = useCallback((tabId) => {
+    setActiveTab(tabId);
+    setMoreMenuOpen(false);
+    setStateMultiSelect(false);
+    setSelectedStateCodes(new Set());
+    setParkMultiSelect(false);
+    setSelectedParkIds(new Set());
   }, []);
 
   const handleLogin = (e) => {
@@ -425,9 +611,15 @@ export default function App() {
     const email = normalizeEmail(emailInput);
     if (!email) return;
     const u = { email, mode: 'email' };
+    try {
+      localStorage.setItem(AUTH_USER_KEY, JSON.stringify(u));
+    } catch {
+      // ignore storage errors
+    }
+    const loaded = loadAccountData(email);
+    lastSavedDataRef.current = loaded;
     setUser(u);
-    localStorage.setItem(AUTH_USER_KEY, JSON.stringify(u));
-    setData(loadAccountData(email));
+    setData(loaded);
     setEmailInput('');
     setPasswordInput('');
   };
@@ -435,42 +627,94 @@ export default function App() {
   const handleDemoLogin = () => {
     const email = 'demo@roam50.furqan.one';
     const u = { email, mode: 'demo' };
+    try {
+      localStorage.setItem(AUTH_USER_KEY, JSON.stringify(u));
+    } catch {
+      // ignore storage errors
+    }
+    const loaded = loadAccountData(email);
+    lastSavedDataRef.current = loaded;
     setUser(u);
-    localStorage.setItem(AUTH_USER_KEY, JSON.stringify(u));
-    setData(loadAccountData(email));
+    setData(loaded);
   };
 
   const handleLogout = () => {
+    // Flush any pending data for current account before logging out
+    if (userEmailRef.current && lastSavedDataRef.current !== dataRef.current) {
+      try {
+        localStorage.setItem(accountStorageKey(userEmailRef.current), JSON.stringify(dataRef.current));
+      } catch {
+        // ignore storage errors
+      }
+    }
+    try {
+      localStorage.removeItem(AUTH_USER_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    lastSavedDataRef.current = DEFAULT_DATA;
     setUser(null);
-    localStorage.removeItem(AUTH_USER_KEY);
     setData(DEFAULT_DATA);
     setSelectedState(null);
-    setUndoSnapshot(null);
+    setMoreMenuOpen(false);
+    setStateMultiSelect(false);
+    setSelectedStateCodes(new Set());
+    setParkMultiSelect(false);
+    setSelectedParkIds(new Set());
+    setStateFilter('all');
+    setParkSearch('');
+    setParkFilter('all');
+    setUndoPatch(null);
+    setToast(null);
     setGeneratedBrief(null);
     setEmailInput('');
     setPasswordInput('');
     setActiveTab('states');
   };
 
-  const load39Preset = () => {
-    setUndoSnapshot(data.states);
-    const nextStates = {};
-    US_STATES.forEach((s) => {
-      nextStates[s.code] = {
-        status: REMAINING_11_CODES.has(s.code) ? 'remaining' : 'visited',
-        notes: data.states[s.code]?.notes || '',
-      };
-    });
-    setData((prev) => ({ ...prev, states: nextStates }));
-    showToast('Loaded 39-state preset (11 remaining).', true);
-  };
+  // Granular Undo: restores only the keys mutated by the bulk/comparison action
+  const handleUndo = useCallback(() => {
+    if (!undoPatch) return;
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
 
-  const undoPreset = () => {
-    if (!undoSnapshot) return;
-    setData((prev) => ({ ...prev, states: undoSnapshot }));
-    setUndoSnapshot(null);
+    setData((prev) => {
+      if (undoPatch.kind === 'full') {
+        return undoPatch.snapshot;
+      }
+      if (undoPatch.kind === 'friends') {
+        return {
+          ...prev,
+          importedFriends: undoPatch.importedFriends,
+          followingIds: undoPatch.followingIds,
+        };
+      }
+      const field = undoPatch.kind; // 'states' | 'parks' | 'cities'
+      const restored = { ...(prev[field] || EMPTY_OBJECT) };
+      for (const [key, prevVal] of Object.entries(undoPatch.previousEntries)) {
+        if (prevVal === undefined) {
+          delete restored[key];
+        } else {
+          // Preserve any notes written after the bulk action while restoring status/visited
+          const currentNotes = restored[key]?.notes;
+          restored[key] =
+            currentNotes !== undefined && prevVal.notes !== currentNotes
+              ? { ...prevVal, notes: currentNotes }
+              : prevVal;
+        }
+      }
+      return { ...prev, [field]: restored };
+    });
+
+    setUndoPatch(null);
     setToast(null);
-  };
+  }, [undoPatch]);
 
   const updateStateStatus = useCallback((code, status) => {
     setData((prev) => ({
@@ -482,14 +726,39 @@ export default function App() {
     }));
   }, []);
 
-  const updateStateNotes = (code, notes) => {
-    setData((prev) => ({
-      ...prev,
-      states: {
-        ...prev.states,
-        [code]: { status: prev.states[code]?.status || 'remaining', notes },
-      },
-    }));
+  const bulkUpdateStates = useCallback(
+    (codes, status) => {
+      if (!codes || codes.length === 0) return;
+      const previousEntries = {};
+      const currentStates = dataRef.current.states;
+      for (let i = 0; i < codes.length; i++) {
+        const code = codes[i];
+        previousEntries[code] = currentStates[code];
+      }
+      setUndoPatch({ kind: 'states', previousEntries });
+      setData((prev) => {
+        const nextStates = { ...prev.states };
+        for (let i = 0; i < codes.length; i++) {
+          const code = codes[i];
+          nextStates[code] = { ...(nextStates[code] || {}), status };
+        }
+        return { ...prev, states: nextStates };
+      });
+      const label = status === 'visited' ? 'visited' : status === 'next' ? 'Next Up' : 'remaining';
+      showToast(`Marked ${codes.length} ${codes.length === 1 ? 'state' : 'states'} as ${label}.`, true);
+    },
+    [showToast]
+  );
+
+  const handleStateNoteChange = (val) => {
+    const nextVal = val.slice(0, 2000);
+    setStateNoteDraft(nextVal);
+    if (!selectedState) return;
+    const code = selectedState.code;
+    if (noteDebounceRef.current) clearTimeout(noteDebounceRef.current);
+    noteDebounceRef.current = setTimeout(() => {
+      commitStateNotes(code, nextVal);
+    }, 400);
   };
 
   const togglePark = useCallback((id) => {
@@ -505,17 +774,98 @@ export default function App() {
     });
   }, []);
 
+  const bulkUpdateParks = useCallback(
+    (ids, visited) => {
+      if (!ids || ids.length === 0) return;
+      const previousEntries = {};
+      const currentParks = dataRef.current.parks;
+      for (let i = 0; i < ids.length; i++) {
+        previousEntries[ids[i]] = currentParks[ids[i]];
+      }
+      setUndoPatch({ kind: 'parks', previousEntries });
+      setData((prev) => {
+        const nextParks = { ...prev.parks };
+        for (let i = 0; i < ids.length; i++) {
+          const id = ids[i];
+          nextParks[id] = { ...(nextParks[id] || {}), visited };
+        }
+        return { ...prev, parks: nextParks };
+      });
+      showToast(
+        visited
+          ? `Stamped ${ids.length} National ${ids.length === 1 ? 'Park' : 'Parks'} as visited.`
+          : `Marked ${ids.length} National ${ids.length === 1 ? 'Park' : 'Parks'} as remaining.`,
+        true
+      );
+    },
+    [showToast]
+  );
+
+  const toggleCity = useCallback((id) => {
+    setData((prev) => {
+      const current = prev.cities?.[id]?.visited || false;
+      return {
+        ...prev,
+        cities: {
+          ...(prev.cities || {}),
+          [id]: { ...(prev.cities?.[id] || {}), visited: !current },
+        },
+      };
+    });
+  }, []);
+
+  const bulkUpdateCities = useCallback(
+    (ids, visited) => {
+      if (!ids || ids.length === 0) return;
+      const previousEntries = {};
+      const currentCities = dataRef.current.cities || EMPTY_OBJECT;
+      for (let i = 0; i < ids.length; i++) {
+        previousEntries[ids[i]] = currentCities[ids[i]];
+      }
+      setUndoPatch({ kind: 'cities', previousEntries });
+      setData((prev) => {
+        const nextCities = { ...(prev.cities || {}) };
+        for (let i = 0; i < ids.length; i++) {
+          const id = ids[i];
+          nextCities[id] = { ...(nextCities[id] || {}), visited };
+        }
+        return { ...prev, cities: nextCities };
+      });
+      showToast(
+        visited
+          ? `Marked ${ids.length} metro ${ids.length === 1 ? 'city' : 'cities'} as visited.`
+          : `Marked ${ids.length} metro ${ids.length === 1 ? 'city' : 'cities'} as remaining.`,
+        true
+      );
+    },
+    [showToast]
+  );
+
   const toggleParkFromComparison = useCallback(
     (id, name) => {
-      const wasVisited = Boolean(data.parks[id]?.visited);
+      const prevEntry = dataRef.current.parks[id];
+      const wasVisited = Boolean(prevEntry?.visited);
+      setUndoPatch({ kind: 'parks', previousEntries: { [id]: prevEntry } });
       togglePark(id);
-      showToast(wasVisited ? `Removed ${name} stamp.` : `Stamped ${name} National Park!`);
+      showToast(wasVisited ? `Removed ${name} stamp.` : `Stamped ${name} National Park!`, true);
     },
-    [data.parks, togglePark, showToast]
+    [togglePark, showToast]
+  );
+
+  const toggleCityFromComparison = useCallback(
+    (id, name) => {
+      const prevEntry = (dataRef.current.cities || EMPTY_OBJECT)[id];
+      const wasVisited = Boolean(prevEntry?.visited);
+      setUndoPatch({ kind: 'cities', previousEntries: { [id]: prevEntry } });
+      toggleCity(id);
+      showToast(wasVisited ? `Removed ${name} from visited cities.` : `Marked ${name} as visited!`, true);
+    },
+    [toggleCity, showToast]
   );
 
   const visitedStatesCount = visitedStateCodes.length;
   const visitedParksCount = visitedParkIds.length;
+  const visitedCitiesCount = visitedCityIds.length;
 
   const leaderboardExplorers = useMemo(() => {
     const othersFromDirectory = Object.values(directoryAccounts).filter(
@@ -526,7 +876,6 @@ export default function App() {
       ...(currentUserProfile.isPublic ? [currentUserProfile] : []),
       ...othersFromDirectory,
       ...imported,
-      ...SEED_COMMUNITY_PROFILES,
     ];
   }, [directoryAccounts, currentUserProfile, data.importedFriends]);
 
@@ -555,18 +904,23 @@ export default function App() {
 
   const removeImportedFriend = useCallback(
     (id, name) => {
+      setUndoPatch({
+        kind: 'friends',
+        importedFriends: dataRef.current.importedFriends || EMPTY_ARRAY,
+        followingIds: dataRef.current.followingIds || EMPTY_ARRAY,
+      });
       setData((prev) => ({
         ...prev,
         importedFriends: (prev.importedFriends || EMPTY_ARRAY).filter((f) => f.id !== id),
         followingIds: (prev.followingIds || EMPTY_ARRAY).filter((x) => x !== id),
       }));
-      showToast(`Removed ${name} from your Field Board.`);
+      showToast(`Removed ${name} from your Field Board.`, true);
     },
     [showToast]
   );
 
   const toggleLeaderboardVisibility = useCallback(() => {
-    const nextPublic = data.profile?.isPublic === false;
+    const nextPublic = dataRef.current.profile?.isPublic === false;
     setData((prev) => ({
       ...prev,
       profile: { ...(prev.profile || {}), isPublic: nextPublic },
@@ -576,7 +930,7 @@ export default function App() {
         ? 'Your profile is now shown on this device’s Field Board.'
         : 'Private Mode enabled — your profile is hidden from the board.'
     );
-  }, [data.profile?.isPublic, showToast]);
+  }, [showToast]);
 
   const updateProfileField = (field, value) => {
     setData((prev) => ({
@@ -587,15 +941,18 @@ export default function App() {
 
   const toggleStateNextFromComparison = useCallback(
     (code, name) => {
-      const isAlreadyNext = data.states[code]?.status === 'next';
+      const prevEntry = dataRef.current.states[code];
+      const isAlreadyNext = prevEntry?.status === 'next';
+      setUndoPatch({ kind: 'states', previousEntries: { [code]: prevEntry } });
       updateStateStatus(code, isAlreadyNext ? 'remaining' : 'next');
       showToast(
         isAlreadyNext
           ? `Removed ${name} from Next Up.`
-          : `Queued ${name} as Next Up in your 50-State Atlas.`
+          : `Bookmarked ${name} as Next Up in your 50-State Atlas.`,
+        true
       );
     },
-    [data.states, updateStateStatus, showToast]
+    [updateStateStatus, showToast]
   );
 
   const remainingStates = useMemo(
@@ -610,46 +967,175 @@ export default function App() {
   }, [optimizerStateOptions, optTarget]);
 
   const filteredStates = useMemo(() => {
-    return US_STATES.filter((s) => {
-      const st = data.states[s.code]?.status || 'remaining';
-      if (stateFilter === 'all') return true;
-      if (stateFilter === 'nonstop') return s.nonstop && st !== 'visited';
-      return st === stateFilter;
-    });
+    if (stateFilter === 'all') return US_STATES;
+    return US_STATES.filter((s) => (data.states[s.code]?.status || 'remaining') === stateFilter);
   }, [data.states, stateFilter]);
 
+  const filteredStateCodeSet = useMemo(() => new Set(filteredStates.map((s) => s.code)), [filteredStates]);
+
   const filteredParks = useMemo(() => {
+    const q = parkSearch.trim().toLowerCase();
     return NATIONAL_PARKS.filter((p) => {
-      const visited = !!data.parks[p.id]?.visited;
+      const visited = Boolean(data.parks[p.id]?.visited);
       if (parkFilter === 'visited' && !visited) return false;
       if (parkFilter === 'remaining' && visited) return false;
-      if (parkSearch.trim()) {
-        const q = parkSearch.toLowerCase();
-        return (
-          p.name.toLowerCase().includes(q) ||
-          p.state.toLowerCase().includes(q) ||
-          p.region.toLowerCase().includes(q)
-        );
-      }
+      if (q && !PARK_SEARCH_INDEX.get(p.id).includes(q)) return false;
       return true;
     });
   }, [data.parks, parkFilter, parkSearch]);
 
+  // Prune selections whenever filteredStates / filteredParks change so bulk apply never mutates hidden items
+  useEffect(() => {
+    setSelectedStateCodes((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set();
+      prev.forEach((code) => {
+        if (filteredStateCodeSet.has(code)) next.add(code);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [filteredStateCodeSet]);
+
+  useEffect(() => {
+    setSelectedParkIds((prev) => {
+      if (prev.size === 0) return prev;
+      const visibleSet = new Set(filteredParks.map((p) => p.id));
+      let changed = false;
+      const next = new Set();
+      prev.forEach((id) => {
+        if (visibleSet.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [filteredParks]);
+
+  // Multi-select helpers for States (pure, StrictMode-safe)
+  const allVisibleStatesSelected = useMemo(
+    () => filteredStates.length > 0 && filteredStates.every((s) => selectedStateCodes.has(s.code)),
+    [filteredStates, selectedStateCodes]
+  );
+
+  const toggleStateSelected = useCallback((code) => {
+    setSelectedStateCodes((prev) => {
+      const next = new Set(prev);
+      if (next.has(code)) next.delete(code);
+      else next.add(code);
+      return next;
+    });
+  }, []);
+
+  const handleToggleStateMultiSelect = useCallback(() => {
+    if (stateMultiSelect) {
+      setStateMultiSelect(false);
+      setSelectedStateCodes(new Set());
+    } else {
+      setStateMultiSelect(true);
+    }
+  }, [stateMultiSelect]);
+
+  const handleSelectAllVisibleStates = useCallback(() => {
+    setStateMultiSelect(true);
+    const next = new Set();
+    for (let i = 0; i < filteredStates.length; i++) next.add(filteredStates[i].code);
+    setSelectedStateCodes(next);
+  }, [filteredStates]);
+
+  const handleClearStatesSelection = useCallback(() => setSelectedStateCodes(new Set()), []);
+
+  const handleApplyStatesBulk = useCallback(
+    (status) => {
+      const codes = Array.from(selectedStateCodes).filter((code) => filteredStateCodeSet.has(code));
+      if (codes.length === 0) return;
+      bulkUpdateStates(codes, status);
+      setSelectedStateCodes(new Set());
+      setStateMultiSelect(false);
+    },
+    [selectedStateCodes, filteredStateCodeSet, bulkUpdateStates]
+  );
+
+  const stateBulkActions = useMemo(
+    () => [
+      { id: 'visited', label: 'Mark Visited', variant: 'primary', onClick: () => handleApplyStatesBulk('visited') },
+      { id: 'next', label: 'Mark Next Up', variant: 'accent', onClick: () => handleApplyStatesBulk('next') },
+      { id: 'remaining', label: 'Mark Remaining', variant: 'ghost', onClick: () => handleApplyStatesBulk('remaining') },
+    ],
+    [handleApplyStatesBulk]
+  );
+
+  // Multi-select helpers for Parks (pure, StrictMode-safe)
+  const allVisibleParksSelected = useMemo(
+    () => filteredParks.length > 0 && filteredParks.every((p) => selectedParkIds.has(p.id)),
+    [filteredParks, selectedParkIds]
+  );
+
+  const toggleParkSelected = useCallback((id) => {
+    setSelectedParkIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const handleToggleParkMultiSelect = useCallback(() => {
+    if (parkMultiSelect) {
+      setParkMultiSelect(false);
+      setSelectedParkIds(new Set());
+    } else {
+      setParkMultiSelect(true);
+    }
+  }, [parkMultiSelect]);
+
+  const handleSelectAllVisibleParks = useCallback(() => {
+    setParkMultiSelect(true);
+    const next = new Set();
+    for (let i = 0; i < filteredParks.length; i++) next.add(filteredParks[i].id);
+    setSelectedParkIds(next);
+  }, [filteredParks]);
+
+  const handleClearParksSelection = useCallback(() => setSelectedParkIds(new Set()), []);
+
+  const handleApplyParksBulk = useCallback(
+    (visited) => {
+      const visibleSet = new Set(filteredParks.map((p) => p.id));
+      const ids = Array.from(selectedParkIds).filter((id) => visibleSet.has(id));
+      if (ids.length === 0) return;
+      bulkUpdateParks(ids, visited);
+      setSelectedParkIds(new Set());
+      setParkMultiSelect(false);
+    },
+    [filteredParks, selectedParkIds, bulkUpdateParks]
+  );
+
+  const parkBulkActions = useMemo(
+    () => [
+      { id: 'visited', label: 'Stamp Visited', variant: 'primary', onClick: () => handleApplyParksBulk(true) },
+      { id: 'remaining', label: 'Mark Remaining', variant: 'ghost', onClick: () => handleApplyParksBulk(false) },
+    ],
+    [handleApplyParksBulk]
+  );
+
   const generateTripBrief = () => {
     const st = US_STATES.find((s) => s.code === effectiveOptTarget) || US_STATES[0];
+    const originText = currentUserProfile.homeAirport
+      ? `from ${currentUserProfile.homeAirport}`
+      : 'from your home airport';
     const brief = {
       id: Date.now(),
       stateCode: st.code,
       stateName: st.name,
       days: optDays,
-      flight: st.nonstop
-        ? `Nonstop available from TPA / PIE into ${st.name}'s primary gateway.`
-        : `1-stop connection from TPA via ATL (Delta) or DFW/ORD (Chase/Capital One transfer).`,
+      flight: `Fly ${originText} into ${st.gateway} (${st.name} primary gateway), or pair nearby regional hubs for lower award pricing.`,
       window: st.window,
       hike: st.hike,
-      pointsStrategy: `Prioritize ${optPoints.join(', ')} for flights & boutique/Marriott Gold stays.`,
+      pointsStrategy: optPoints.length
+        ? `Prioritize ${optPoints.join(', ')} for flexible award flights & boutique or points-friendly stays.`
+        : 'Compare cash vs. flexible transfer partners for peak-season availability.',
       coffeeAndDining:
-        'Local specialty medium-roast espresso roasters + strictly alcohol-free & pork-free dining picks.',
+        'Seek out local specialty coffee roasters and top-rated neighborhood spots near your trailhead.',
     };
     setGeneratedBrief(brief);
   };
@@ -658,19 +1144,29 @@ export default function App() {
     if (!generatedBrief) return;
     setData((prev) => ({
       ...prev,
-      savedBriefs: [generatedBrief, ...(prev.savedBriefs || EMPTY_ARRAY)],
+      savedBriefs: [
+        generatedBrief,
+        ...(prev.savedBriefs || EMPTY_ARRAY).filter((b) => b.id !== generatedBrief.id),
+      ].slice(0, 50),
     }));
     showToast(`Saved ${generatedBrief.stateName} trip brief.`);
   };
 
+  const removeSavedBrief = (id) => {
+    setData((prev) => ({
+      ...prev,
+      savedBriefs: (prev.savedBriefs || EMPTY_ARRAY).filter((b) => b.id !== id),
+    }));
+  };
+
   const exportBackup = () => {
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const blob = new Blob([JSON.stringify(dataRef.current, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `roam50-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const importBackup = (e) => {
@@ -681,19 +1177,42 @@ export default function App() {
     reader.onload = () => {
       try {
         const parsed = JSON.parse(reader.result);
+        if (!hasRecognizedBackupKey(parsed)) {
+          showToast('Not a valid Roam50 backup file.');
+          return;
+        }
         const sanitized = sanitizeAccountData(parsed);
         if (!sanitized) {
           showToast('Invalid JSON backup structure.');
           return;
         }
+        setUndoPatch({ kind: 'full', snapshot: dataRef.current });
         setData(sanitized);
-        showToast('Backup restored successfully.');
+        showToast('Backup restored successfully.', true);
       } catch {
         showToast('Invalid JSON backup file.');
       }
     };
     reader.readAsText(file);
   };
+
+  const isMoreSectionActive = MORE_TAB_IDS.has(activeTab);
+  const activeMoreLabel =
+    activeTab === 'cities'
+      ? 'Cities'
+      : activeTab === 'optimizer'
+      ? 'Optimizer'
+      : activeTab === 'profile'
+      ? 'Profile'
+      : 'More';
+
+  const anyBulkBarOpen =
+    (activeTab === 'states' && stateMultiSelect && selectedStateCodes.size > 0 && filteredStates.length > 0) ||
+    (activeTab === 'parks' && parkMultiSelect && selectedParkIds.size > 0 && filteredParks.length > 0) ||
+    (activeTab === 'cities' && citiesBulkBarOpen);
+
+  const statesProgressPct = Math.round((visitedStatesCount / 50) * 100);
+  const parksProgressPct = Math.round((visitedParksCount / 63) * 100);
 
   // Auth Screen
   if (!user) {
@@ -706,7 +1225,7 @@ export default function App() {
             </div>
             <h1 className="font-serif text-4xl font-bold tracking-tight">Roam50</h1>
             <p className="text-sm text-[#FAF8F5]/80 mt-2">
-              Track all 50 U.S. states, stamp all 63 National Parks, and compare journeys with fellow explorers.
+              Track all 50 U.S. states, stamp all 63 National Parks, check off the Top 50 U.S. cities, and compare journeys with friends & family.
             </p>
           </div>
           <form onSubmit={handleLogin} className="p-7 space-y-4">
@@ -723,7 +1242,7 @@ export default function App() {
                 required
                 value={emailInput}
                 onChange={(e) => setEmailInput(e.target.value)}
-                placeholder="you@furqan.one"
+                placeholder="you@example.com"
                 className="w-full px-4 py-3 rounded-xl border border-[#1B4332]/15 bg-[#FAF8F5] focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
               />
             </div>
@@ -765,23 +1284,26 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#FAF8F5] pb-24 lg:pb-10">
-      {/* Desktop Top Bar */}
-      <header className="sticky top-0 z-30 bg-[#FAF8F5]/90 backdrop-blur-md border-b border-[#1B4332]/10">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 shrink-0">
+      {/* Top Bar */}
+      <header className="sticky top-0 z-30 bg-[#FAF8F5]/95 backdrop-blur-md border-b border-[#1B4332]/10">
+        <div className="max-w-6xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 shrink-0">
             <div className="w-9 h-9 rounded-xl bg-[#1B4332] text-[#FAF8F5] flex items-center justify-center font-serif font-bold text-lg">
               R
             </div>
-            <div>
-              <span className="font-serif text-xl font-bold text-[#1B4332]">Roam50</span>
-              <span className="ml-2 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#1B4332]/10 text-[#1B4332]">
+            <div className="flex items-center">
+              <span className="font-serif text-lg sm:text-xl font-bold text-[#1B4332]">Roam50</span>
+              <span className="hidden sm:inline-block ml-2 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#1B4332]/10 text-[#1B4332]">
                 {user.mode === 'demo' ? 'Demo' : 'Saved Locally'}
               </span>
             </div>
           </div>
 
-          <nav className="hidden lg:flex items-center gap-1 bg-white p-1 rounded-2xl border border-[#1B4332]/10" aria-label="Main navigation">
-            {DESKTOP_TABS.map((tab) => {
+          <nav
+            className="hidden lg:flex items-center gap-1 bg-white p-1 rounded-2xl border border-[#1B4332]/10"
+            aria-label="Main navigation"
+          >
+            {PRIMARY_TABS.map((tab) => {
               const Icon = tab.icon;
               const active = activeTab === tab.id;
               return (
@@ -789,7 +1311,7 @@ export default function App() {
                   key={tab.id}
                   type="button"
                   aria-current={active ? 'page' : undefined}
-                  onClick={() => setActiveTab(tab.id)}
+                  onClick={() => navigateToTab(tab.id)}
                   className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-semibold transition ${
                     active ? 'bg-[#1B4332] text-white' : 'text-[#1F2933]/75 hover:text-[#1B4332]'
                   }`}
@@ -799,79 +1321,139 @@ export default function App() {
                 </button>
               );
             })}
+            <button
+              type="button"
+              aria-expanded={moreMenuOpen}
+              aria-haspopup="dialog"
+              onClick={() => setMoreMenuOpen(true)}
+              className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-semibold transition ${
+                isMoreSectionActive ? 'bg-[#1B4332] text-white' : 'text-[#1F2933]/75 hover:text-[#1B4332]'
+              }`}
+            >
+              <Menu className="w-4 h-4" aria-hidden="true" />
+              {activeMoreLabel}
+            </button>
           </nav>
 
-          <div className="flex items-center gap-4 shrink-0 tabular-nums">
-            <div className="flex items-center gap-2">
-              <ProgressRing value={visitedStatesCount} total={50} color="#C85A32" />
-              <div className="leading-tight">
-                <div className="text-xs font-bold text-[#1B4332]">{visitedStatesCount}/50</div>
-                <div className="text-[11px] text-[#1F2933]/70">States</div>
-              </div>
-            </div>
-            <div className="hidden sm:flex items-center gap-2">
-              <ProgressRing value={visitedParksCount} total={63} color="#1B4332" />
-              <div className="leading-tight">
-                <div className="text-xs font-bold text-[#1B4332]">{visitedParksCount}/63</div>
-                <div className="text-[11px] text-[#1F2933]/70">Parks</div>
-              </div>
-            </div>
+          {/* Always-Discoverable 3-Pillar Progress Counters */}
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0 tabular-nums">
+            {[
+              { id: 'states', label: 'States', value: visitedStatesCount, total: 50, color: '#C85A32' },
+              { id: 'parks', label: 'Parks', value: visitedParksCount, total: 63, color: '#1B4332' },
+              { id: 'cities', label: 'Cities', value: visitedCitiesCount, total: 50, color: '#D4A373' },
+            ].map((item) => {
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => navigateToTab(item.id)}
+                  aria-label={`Go to ${item.label}: ${item.value} of ${item.total}`}
+                  className={`flex items-center gap-1.5 px-2 py-1 rounded-xl border transition ${
+                    active
+                      ? 'bg-white border-[#C85A32] shadow-sm'
+                      : 'border-transparent hover:bg-white/80 hover:border-[#1B4332]/15'
+                  }`}
+                >
+                  <span className="hidden sm:inline-flex">
+                    <ProgressRing value={item.value} total={item.total} color={item.color} size={28} />
+                  </span>
+                  <div className="leading-tight text-left">
+                    <div className="text-[11px] sm:text-xs font-bold text-[#1B4332]">
+                      {item.value}/{item.total}
+                    </div>
+                    <div className="text-[9px] sm:text-[10px] text-[#1F2933]/70">{item.label}</div>
+                  </div>
+                </button>
+              );
+            })}
           </div>
         </div>
       </header>
 
-      <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-6 space-y-6">
+      <main className={`max-w-6xl mx-auto px-4 sm:px-6 pt-6 space-y-6 ${anyBulkBarOpen ? 'pb-28 lg:pb-24' : ''}`}>
         {/* STATES TAB */}
         {activeTab === 'states' && (
           <>
-            <section className="bg-[#1B4332] text-[#FAF8F5] rounded-3xl p-6 sm:p-8 topo-bg flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              <div>
-                <p className="text-xs uppercase tracking-widest text-[#D4A373] font-semibold">50-State Atlas</p>
-                <h2 className="font-serif text-3xl font-bold mt-1 tabular-nums">
-                  {visitedStatesCount} Visited · {50 - visitedStatesCount} Remaining
-                </h2>
-                <p className="text-sm text-[#FAF8F5]/80 mt-1">
-                  Tap any state tile to log status, notes, warm-weather windows, and TPA/PIE nonstop flights.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={load39Preset}
-                className="min-h-[44px] shrink-0 px-4 py-2.5 rounded-xl bg-[#C85A32] hover:bg-[#b54e29] text-white text-sm font-semibold transition"
+            <section className="bg-[#1B4332] text-[#FAF8F5] rounded-3xl p-6 sm:p-8 topo-bg">
+              <p className="text-xs uppercase tracking-widest text-[#D4A373] font-semibold">50-State Atlas</p>
+              <h2 className="font-serif text-3xl font-bold mt-1 tabular-nums">
+                {visitedStatesCount} Visited · {50 - visitedStatesCount} Remaining
+              </h2>
+              <p className="text-sm text-[#FAF8F5]/80 mt-1">
+                Tap any state tile to log status, trip notes, and best seasons—or use Multi-Select to check off states in bulk.
+              </p>
+              <div
+                className="h-1.5 rounded-full bg-white/15 mt-3 overflow-hidden max-w-md"
+                role="progressbar"
+                aria-label="50 states progress"
+                aria-valuenow={visitedStatesCount}
+                aria-valuemin={0}
+                aria-valuemax={50}
               >
-                Load 39-State Preset
-              </button>
+                <div
+                  className="h-full rounded-full bg-[#D4A373] transition-all duration-300"
+                  style={{ width: `${statesProgressPct}%` }}
+                />
+              </div>
             </section>
 
             {/* Cartogram */}
-            <section className="bg-white rounded-3xl p-4 sm:p-6 border border-[#1B4332]/10 overflow-x-auto">
-              <div className="min-w-[640px] grid grid-cols-12 gap-1.5">
-                {CARTOGRAM_GRID.map((st, idx) => {
-                  if (!st) return <div key={idx} className="aspect-square" />;
-                  const status = data.states[st.code]?.status || 'remaining';
-                  const bg =
-                    status === 'visited'
-                      ? 'bg-[#1B4332] text-white'
-                      : status === 'next'
-                      ? 'bg-[#C85A32] text-white'
-                      : 'bg-[#FAF8F5] text-[#1B4332] border border-[#1B4332]/15 hover:border-[#C85A32]';
-                  return (
-                    <button
-                      key={st.code}
-                      type="button"
-                      onClick={() => setSelectedState(st)}
-                      className={`aspect-square rounded-xl flex flex-col items-center justify-center font-bold text-xs transition relative ${bg}`}
-                      title={`${st.name} (${status})`}
-                    >
-                      <span>{st.code}</span>
-                      {st.nonstop && status !== 'visited' && (
-                        <span className="w-1.5 h-1.5 rounded-full bg-[#D4A373] absolute top-1.5 right-1.5" aria-hidden="true" />
-                      )}
-                    </button>
-                  );
-                })}
+            <section className="bg-white rounded-3xl p-4 sm:p-6 border border-[#1B4332]/10 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {stateMultiSelect ? (
+                  <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-[#C85A32]/15 text-[#C85A32]">
+                    Multi-Select On · Tap states on the map or list below
+                  </span>
+                ) : (
+                  <span className="text-xs font-semibold text-[#1B4332]/75">Interactive U.S. State Grid</span>
+                )}
+                <span className="text-[11px] font-medium text-[#1F2933]/65 sm:hidden">Swipe map →</span>
               </div>
-              <div className="flex flex-wrap items-center gap-4 mt-4 text-xs text-[#1F2933]/75">
+
+              <div className="overflow-x-auto pb-1">
+                <div className="min-w-[640px] grid grid-cols-12 gap-1.5">
+                  {CARTOGRAM_GRID.map((st, idx) => {
+                    if (!st) return <div key={idx} className="aspect-square" />;
+                    const status = data.states[st.code]?.status || 'remaining';
+                    const matchesFilter = filteredStateCodeSet.has(st.code);
+                    const isSelected = selectedStateCodes.has(st.code);
+                    const statusLabel = status === 'next' ? 'Next Up' : status === 'visited' ? 'Visited' : 'Remaining';
+                    const bg =
+                      status === 'visited'
+                        ? 'bg-[#1B4332] text-white'
+                        : status === 'next'
+                        ? 'bg-[#C85A32] text-white'
+                        : 'bg-[#FAF8F5] text-[#1B4332] border border-[#1B4332]/15 hover:border-[#C85A32]';
+                    return (
+                      <button
+                        key={st.code}
+                        type="button"
+                        disabled={!matchesFilter}
+                        aria-label={`${st.name} (${st.code}) — ${statusLabel}`}
+                        aria-pressed={stateMultiSelect ? isSelected : undefined}
+                        onClick={() => (stateMultiSelect ? toggleStateSelected(st.code) : setSelectedState(st))}
+                        className={`aspect-square rounded-xl flex flex-col items-center justify-center font-bold text-xs transition active:scale-95 relative ${bg} ${
+                          !matchesFilter ? 'opacity-25 cursor-not-allowed' : ''
+                        } ${stateMultiSelect && isSelected ? 'ring-2 ring-[#C85A32] ring-offset-2' : ''}`}
+                        title={`${st.name} (${statusLabel})`}
+                      >
+                        <span aria-hidden="true">{st.code}</span>
+                        {stateMultiSelect && isSelected && (
+                          <span
+                            className="w-4 h-4 rounded-full bg-[#C85A32] text-white flex items-center justify-center absolute -top-1 -right-1 shadow"
+                            aria-hidden="true"
+                          >
+                            <Check className="w-2.5 h-2.5" />
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4 text-xs text-[#1F2933]/75">
                 <span className="flex items-center gap-1.5">
                   <span className="w-3 h-3 rounded bg-[#1B4332]" aria-hidden="true" /> Visited
                 </span>
@@ -881,21 +1463,23 @@ export default function App() {
                 <span className="flex items-center gap-1.5">
                   <span className="w-3 h-3 rounded bg-[#FAF8F5] border border-[#1B4332]/20" aria-hidden="true" /> Remaining
                 </span>
-                <span className="flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-[#D4A373]" aria-hidden="true" /> Nonstop from TPA/PIE
-                </span>
               </div>
             </section>
 
-            {/* Filter & List */}
+            {/* Filter Strip with Live Counts */}
             <div className="flex flex-wrap gap-2">
-              {STATE_FILTERS.map((f) => (
+              {[
+                { id: 'all', label: `All (${US_STATES.length})` },
+                { id: 'remaining', label: `Remaining (${remainingStatesCount})` },
+                { id: 'next', label: `Next Up (${nextStateCodes.length})` },
+                { id: 'visited', label: `Visited (${visitedStatesCount})` },
+              ].map((f) => (
                 <button
                   key={f.id}
                   type="button"
                   aria-pressed={stateFilter === f.id}
                   onClick={() => setStateFilter(f.id)}
-                  className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold transition ${
+                  className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold tabular-nums transition ${
                     stateFilter === f.id
                       ? 'bg-[#1B4332] text-white'
                       : 'bg-white border border-[#1B4332]/15 text-[#1B4332]'
@@ -906,54 +1490,118 @@ export default function App() {
               ))}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              {filteredStates.map((st) => {
-                const status = data.states[st.code]?.status || 'remaining';
-                return (
-                  <button
-                    key={st.code}
-                    type="button"
-                    onClick={() => setSelectedState(st)}
-                    className="text-left bg-white p-4 rounded-2xl border border-[#1B4332]/10 hover:border-[#C85A32] transition flex items-start justify-between gap-3"
-                  >
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-serif font-bold text-lg text-[#1B4332]">{st.name}</span>
-                        {st.nonstop && (
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#D4A373]/25 text-[#1B4332]">
-                            TPA/PIE
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-xs text-[#1F2933]/70 mt-1">
-                        {st.window} · {st.hike}
-                      </p>
-                    </div>
-                    <span
-                      className={`text-[11px] font-semibold px-2.5 py-1 rounded-full capitalize ${
-                        status === 'visited'
-                          ? 'bg-[#1B4332] text-white'
-                          : status === 'next'
-                          ? 'bg-[#C85A32] text-white'
-                          : 'bg-[#FAF8F5] text-[#1B4332]'
+            {/* Multi-Select & Select All Toolbar for States */}
+            <BulkSelectToolbar
+              itemLabel={STATE_ITEM_LABEL}
+              visibleCount={filteredStates.length}
+              isFiltered={stateFilter !== 'all'}
+              multiSelectMode={stateMultiSelect}
+              selectedCount={selectedStateCodes.size}
+              allVisibleSelected={allVisibleStatesSelected}
+              onToggleMultiSelect={handleToggleStateMultiSelect}
+              onSelectAllVisible={handleSelectAllVisibleStates}
+              onClearSelection={handleClearStatesSelection}
+              actions={stateBulkActions}
+            />
+
+            {filteredStates.length === 0 ? (
+              <div className="bg-white rounded-3xl p-10 border border-dashed border-[#1B4332]/20 text-center space-y-3">
+                <p className="text-sm font-semibold text-[#1B4332]">No states match this filter yet</p>
+                <button
+                  type="button"
+                  onClick={() => setStateFilter('all')}
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-[#1B4332] text-white text-xs font-semibold"
+                >
+                  Show All 50 States
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {filteredStates.map((st) => {
+                  const status = data.states[st.code]?.status || 'remaining';
+                  const isSelected = selectedStateCodes.has(st.code);
+                  return (
+                    <button
+                      key={st.code}
+                      type="button"
+                      aria-pressed={stateMultiSelect ? isSelected : undefined}
+                      onClick={() => (stateMultiSelect ? toggleStateSelected(st.code) : setSelectedState(st))}
+                      className={`text-left bg-white p-4 rounded-2xl border border-[#1B4332]/10 hover:border-[#C85A32] transition active:scale-[0.98] flex items-start justify-between gap-3 ${
+                        stateMultiSelect && isSelected ? 'ring-2 ring-[#C85A32] ring-offset-2 border-[#C85A32]' : ''
                       }`}
                     >
-                      {status}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-serif font-bold text-lg text-[#1B4332]">{st.name}</span>
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#FAF8F5] text-[#1B4332]/75">
+                            {st.region}
+                          </span>
+                          {stateMultiSelect && status !== 'remaining' && (
+                            <span
+                              className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                                status === 'visited' ? 'bg-[#1B4332] text-white' : 'bg-[#C85A32] text-white'
+                              }`}
+                            >
+                              {status === 'next' ? 'Next Up' : 'Visited'}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-[#1F2933]/70 mt-1">
+                          {st.window} · {st.hike}
+                        </p>
+                      </div>
+                      {stateMultiSelect ? (
+                        <div
+                          className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                            isSelected ? 'bg-[#C85A32] text-white' : 'bg-[#FAF8F5] text-[#1B4332]/50'
+                          }`}
+                          aria-hidden="true"
+                        >
+                          {isSelected ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />}
+                        </div>
+                      ) : (
+                        <span
+                          className={`text-[11px] font-semibold px-2.5 py-1 rounded-full shrink-0 ${
+                            status === 'visited'
+                              ? 'bg-[#1B4332] text-white'
+                              : status === 'next'
+                              ? 'bg-[#C85A32] text-white'
+                              : 'bg-[#FAF8F5] text-[#1B4332]'
+                          }`}
+                        >
+                          {status === 'next' ? 'Next Up' : status === 'visited' ? 'Visited' : 'Remaining'}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </>
         )}
 
         {/* PARKS TAB */}
         {activeTab === 'parks' && (
           <>
-            <section className="bg-[#1B4332] text-[#FAF8F5] rounded-3xl p-6 sm:p-8 topo-bg">
-              <p className="text-xs uppercase tracking-widest text-[#D4A373] font-semibold">National Park Passport</p>
-              <h2 className="font-serif text-3xl font-bold mt-1 tabular-nums">{visitedParksCount} of 63 Parks Stamped</h2>
-              <div className="mt-4 flex flex-col sm:flex-row gap-3">
+            <section className="bg-[#1B4332] text-[#FAF8F5] rounded-3xl p-6 sm:p-8 topo-bg space-y-4">
+              <div>
+                <p className="text-xs uppercase tracking-widest text-[#D4A373] font-semibold">National Park Passport</p>
+                <h2 className="font-serif text-3xl font-bold mt-1 tabular-nums">{visitedParksCount} of 63 Parks Stamped</h2>
+                <div
+                  className="h-1.5 rounded-full bg-white/15 mt-3 overflow-hidden max-w-md"
+                  role="progressbar"
+                  aria-label="63 National Parks progress"
+                  aria-valuenow={visitedParksCount}
+                  aria-valuemin={0}
+                  aria-valuemax={63}
+                >
+                  <div
+                    className="h-full rounded-full bg-[#D4A373] transition-all duration-300"
+                    style={{ width: `${parksProgressPct}%` }}
+                  />
+                </div>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-3">
                 <div className="relative flex-1">
                   <Search className="w-4 h-4 absolute left-3.5 top-3.5 text-[#1B4332]/50" aria-hidden="true" />
                   <input
@@ -962,79 +1610,160 @@ export default function App() {
                     value={parkSearch}
                     onChange={(e) => setParkSearch(e.target.value)}
                     placeholder="Search park, state, or region..."
-                    className="w-full min-h-[44px] pl-10 pr-4 py-2.5 rounded-xl bg-white text-[#1F2933] text-sm focus:outline-none"
+                    className="w-full min-h-[44px] pl-10 pr-4 py-2.5 rounded-xl bg-white text-[#1F2933] text-sm focus:outline-none focus:ring-2 focus:ring-[#D4A373]"
                   />
                 </div>
                 <div className="flex gap-2">
-                  {['all', 'visited', 'remaining'].map((f) => (
+                  {[
+                    { id: 'all', label: `All (${NATIONAL_PARKS.length})` },
+                    { id: 'visited', label: `Visited (${visitedParksCount})` },
+                    { id: 'remaining', label: `Remaining (${NATIONAL_PARKS.length - visitedParksCount})` },
+                  ].map((f) => (
                     <button
-                      key={f}
+                      key={f.id}
                       type="button"
-                      aria-pressed={parkFilter === f}
-                      onClick={() => setParkFilter(f)}
-                      className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-semibold capitalize ${
-                        parkFilter === f ? 'bg-[#C85A32] text-white' : 'bg-white/15 text-white'
+                      aria-pressed={parkFilter === f.id}
+                      onClick={() => setParkFilter(f.id)}
+                      className={`min-h-[44px] px-3 py-2 rounded-xl text-xs font-semibold tabular-nums ${
+                        parkFilter === f.id ? 'bg-[#C85A32] text-white' : 'bg-white/15 text-white'
                       }`}
                     >
-                      {f}
+                      {f.label}
                     </button>
                   ))}
                 </div>
               </div>
             </section>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              {filteredParks.map((park) => {
-                const visited = !!data.parks[park.id]?.visited;
-                return (
-                  <button
-                    key={park.id}
-                    type="button"
-                    aria-pressed={visited}
-                    onClick={() => togglePark(park.id)}
-                    className={`text-left p-4 rounded-2xl border transition flex items-center justify-between gap-3 ${
-                      visited
-                        ? 'bg-[#1B4332] text-white border-[#1B4332]'
-                        : 'bg-white text-[#1F2933] border-[#1B4332]/10 hover:border-[#C85A32]'
-                    }`}
-                  >
-                    <div>
-                      <div className="font-serif font-bold text-base">{park.name}</div>
-                      <div className={`text-xs mt-0.5 ${visited ? 'text-white/80' : 'text-[#1F2933]/70'}`}>
-                        {park.state} · {park.region} · {park.season}
-                      </div>
-                    </div>
-                    <div
-                      className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${
-                        visited ? 'bg-[#C85A32] text-white' : 'bg-[#FAF8F5] text-[#1B4332]/40'
-                      }`}
-                      aria-hidden="true"
+            {/* Multi-Select & Select All Toolbar for National Parks */}
+            <BulkSelectToolbar
+              itemLabel={PARK_ITEM_LABEL}
+              visibleCount={filteredParks.length}
+              isFiltered={parkFilter !== 'all' || Boolean(parkSearch.trim())}
+              multiSelectMode={parkMultiSelect}
+              selectedCount={selectedParkIds.size}
+              allVisibleSelected={allVisibleParksSelected}
+              onToggleMultiSelect={handleToggleParkMultiSelect}
+              onSelectAllVisible={handleSelectAllVisibleParks}
+              onClearSelection={handleClearParksSelection}
+              actions={parkBulkActions}
+            />
+
+            {filteredParks.length === 0 ? (
+              <div className="bg-white rounded-3xl p-10 border border-dashed border-[#1B4332]/20 text-center space-y-3">
+                <p className="text-sm font-semibold text-[#1B4332]">No National Parks match your current filter</p>
+                <p className="text-xs text-[#1F2933]/70">
+                  Clear your search or switch back to All to browse all 63 U.S. National Parks.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setParkSearch('');
+                    setParkFilter('all');
+                  }}
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-[#1B4332] text-white text-xs font-semibold"
+                >
+                  Clear Filters
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {filteredParks.map((park) => {
+                  const visited = Boolean(data.parks[park.id]?.visited);
+                  const isSelected = selectedParkIds.has(park.id);
+                  return (
+                    <button
+                      key={park.id}
+                      type="button"
+                      aria-pressed={parkMultiSelect ? isSelected : visited}
+                      onClick={() => (parkMultiSelect ? toggleParkSelected(park.id) : togglePark(park.id))}
+                      className={`text-left p-4 rounded-2xl border transition active:scale-[0.98] flex items-center justify-between gap-3 ${
+                        visited
+                          ? 'bg-[#1B4332] text-white border-[#1B4332]'
+                          : 'bg-white text-[#1F2933] border-[#1B4332]/10 hover:border-[#C85A32]'
+                      } ${parkMultiSelect && isSelected ? 'ring-2 ring-[#C85A32] ring-offset-2' : ''}`}
                     >
-                      <Check className="w-4 h-4" />
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+                      <div>
+                        <div className="font-serif font-bold text-base">{park.name}</div>
+                        <div className={`text-xs mt-0.5 ${visited ? 'text-white/80' : 'text-[#1F2933]/70'}`}>
+                          {park.state} · {park.region} · {park.season}
+                        </div>
+                      </div>
+                      {parkMultiSelect ? (
+                        <div
+                          className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                            isSelected
+                              ? 'bg-[#C85A32] text-white'
+                              : visited
+                              ? 'bg-white/15 text-white/75'
+                              : 'bg-[#FAF8F5] text-[#1B4332]/50'
+                          }`}
+                          aria-hidden="true"
+                        >
+                          {isSelected ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />}
+                        </div>
+                      ) : (
+                        <div
+                          className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${
+                            visited ? 'bg-[#C85A32] text-white' : 'bg-[#FAF8F5] text-[#1B4332]/40'
+                          }`}
+                          aria-hidden="true"
+                        >
+                          <Check className="w-4 h-4" />
+                        </div>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </>
         )}
 
-        {/* LEADERBOARD TAB */}
+        {/* CITIES TAB (Code-split) */}
+        {activeTab === 'cities' && (
+          <Suspense
+            fallback={
+              <div className="bg-white rounded-3xl p-10 border border-[#1B4332]/10 text-center text-sm text-[#1B4332]/70">
+                Loading Top 50 U.S. Cities...
+              </div>
+            }
+          >
+            <CitiesView
+              citiesData={data.cities || EMPTY_OBJECT}
+              visitedCount={visitedCitiesCount}
+              onToggleCity={toggleCity}
+              onBulkUpdateCities={bulkUpdateCities}
+              onBulkBarChange={setCitiesBulkBarOpen}
+            />
+          </Suspense>
+        )}
+
+        {/* LEADERBOARD TAB (Code-split) */}
         {activeTab === 'leaderboard' && (
-          <LeaderboardView
-            currentUserProfile={currentUserProfile}
-            explorers={leaderboardExplorers}
-            followingIds={data.followingIds || EMPTY_ARRAY}
-            nextStateCodes={nextStateCodes}
-            onToggleFollow={toggleFollow}
-            onImportFriend={importFriendProfile}
-            onRemoveFriend={removeImportedFriend}
-            onToggleVisibility={toggleLeaderboardVisibility}
-            onToggleStateNext={toggleStateNextFromComparison}
-            onTogglePark={toggleParkFromComparison}
-            onNavigateTab={setActiveTab}
-            showToast={showToast}
-          />
+          <Suspense
+            fallback={
+              <div className="bg-white rounded-3xl p-10 border border-[#1B4332]/10 text-center text-sm text-[#1B4332]/70">
+                Loading Explorers Field Board...
+              </div>
+            }
+          >
+            <LeaderboardView
+              currentUserProfile={currentUserProfile}
+              explorers={leaderboardExplorers}
+              followingIds={data.followingIds || EMPTY_ARRAY}
+              nextStateCodes={nextStateCodes}
+              onToggleFollow={toggleFollow}
+              onImportFriend={importFriendProfile}
+              onRemoveFriend={removeImportedFriend}
+              onToggleVisibility={toggleLeaderboardVisibility}
+              onToggleStateNext={toggleStateNextFromComparison}
+              onTogglePark={toggleParkFromComparison}
+              onToggleCity={toggleCityFromComparison}
+              onNavigateTab={navigateToTab}
+              showToast={showToast}
+            />
+          </Suspense>
         )}
 
         {/* OPTIMIZER TAB */}
@@ -1043,10 +1772,23 @@ export default function App() {
             <section className="lg:col-span-2 bg-white rounded-3xl p-6 border border-[#1B4332]/10 space-y-5">
               <div>
                 <p className="text-xs uppercase tracking-widest text-[#C85A32] font-semibold">
-                  TPA / PIE Travel Optimizer
+                  Points & Route Planner
                 </p>
                 <h2 className="font-serif text-2xl font-bold text-[#1B4332] mt-1">Plan Your Next State</h2>
               </div>
+
+              {!currentUserProfile.homeAirport && (
+                <div className="rounded-xl bg-[#FAF8F5] border border-[#1B4332]/10 px-3.5 py-2.5 text-xs text-[#1F2933]/75 flex items-center justify-between gap-2">
+                  <span>Set your home airport for personalized flight routing.</span>
+                  <button
+                    type="button"
+                    onClick={() => navigateToTab('profile')}
+                    className="font-semibold text-[#C85A32] hover:underline shrink-0"
+                  >
+                    Set in Profile
+                  </button>
+                </div>
+              )}
 
               <div>
                 <label
@@ -1063,7 +1805,7 @@ export default function App() {
                 >
                   {optimizerStateOptions.map((s) => (
                     <option key={s.code} value={s.code}>
-                      {s.name} ({s.code}) {s.nonstop ? '· Nonstop TPA/PIE' : ''}
+                      {s.name} ({s.code}) · {s.gateway}
                     </option>
                   ))}
                 </select>
@@ -1167,7 +1909,7 @@ export default function App() {
                     </div>
                     <div className="p-4 rounded-2xl bg-[#FAF8F5]">
                       <div className="flex items-center gap-2 text-xs font-bold text-[#1B4332] mb-1">
-                        <Coffee className="w-4 h-4 text-[#C85A32]" aria-hidden="true" /> Coffee & Dining Filter
+                        <Coffee className="w-4 h-4 text-[#C85A32]" aria-hidden="true" /> Coffee & Local Picks
                       </div>
                       <p className="text-sm text-[#1F2933]/80">{generatedBrief.coffeeAndDining}</p>
                     </div>
@@ -1182,6 +1924,49 @@ export default function App() {
               ) : (
                 <div className="bg-white rounded-3xl p-10 border border-dashed border-[#1B4332]/20 text-center text-sm text-[#1F2933]/70">
                   Select a remaining state and tap <strong>Generate Trip Brief</strong> to build a tailored itinerary.
+                </div>
+              )}
+
+              {/* Saved Trip Briefs */}
+              {Array.isArray(data.savedBriefs) && data.savedBriefs.length > 0 && (
+                <div className="bg-white rounded-3xl p-6 border border-[#1B4332]/10 space-y-3">
+                  <h3 className="font-serif text-xl font-bold text-[#1B4332]">
+                    Saved Trip Briefs ({data.savedBriefs.length})
+                  </h3>
+                  <div className="space-y-2.5">
+                    {data.savedBriefs.map((brief) => (
+                      <div
+                        key={brief.id}
+                        className="p-3.5 rounded-2xl bg-[#FAF8F5] border border-[#1B4332]/10 flex items-start justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-serif font-bold text-base text-[#1B4332]">
+                            {brief.stateName} · {brief.days} Days
+                          </div>
+                          <p className="text-xs text-[#1F2933]/75 mt-0.5">
+                            {brief.hike} ({brief.window})
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setGeneratedBrief(brief)}
+                            className="min-h-[36px] px-3 py-1 rounded-xl bg-white border border-[#1B4332]/15 text-xs font-semibold text-[#1B4332] hover:border-[#C85A32]"
+                          >
+                            View
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => removeSavedBrief(brief.id)}
+                            aria-label={`Delete saved brief for ${brief.stateName}`}
+                            className="w-9 h-9 rounded-xl bg-white border border-[#1B4332]/15 text-[#1B4332]/65 hover:text-red-700 hover:border-red-300 flex items-center justify-center"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </section>
@@ -1241,7 +2026,7 @@ export default function App() {
                     htmlFor="profile-airport"
                     className="block text-[11px] font-semibold uppercase text-[#1B4332]/75 mb-1"
                   >
-                    Home Airport
+                    Home Airport (Optional)
                   </label>
                   <input
                     id="profile-airport"
@@ -1249,7 +2034,7 @@ export default function App() {
                     onChange={(e) =>
                       updateProfileField('homeAirport', e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5))
                     }
-                    placeholder="TPA"
+                    placeholder="e.g. ORD"
                     className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
                   />
                 </div>
@@ -1286,17 +2071,162 @@ export default function App() {
         )}
       </main>
 
+      {/* More / Hamburger Menu Sheet */}
+      {moreMenuOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          onClick={closeMoreMenu}
+        >
+          <div
+            ref={moreDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="more-menu-title"
+            className="w-full sm:max-w-md max-h-[88vh] overflow-y-auto bg-white rounded-t-3xl sm:rounded-3xl p-5 pb-modal-safe space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-10 h-1 rounded-full bg-[#1B4332]/20 mx-auto -mt-1 sm:hidden" aria-hidden="true" />
+            <div className="flex items-center justify-between">
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-widest text-[#C85A32]">Field Guide</p>
+                <h3 id="more-menu-title" className="font-serif text-2xl font-bold text-[#1B4332]">
+                  More Destinations & Tools
+                </h3>
+              </div>
+              <button
+                ref={moreMenuCloseRef}
+                type="button"
+                onClick={closeMoreMenu}
+                aria-label="Close more menu"
+                className="w-10 h-10 rounded-full bg-[#FAF8F5] text-[#1B4332] flex items-center justify-center"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-[10px] font-bold uppercase tracking-widest text-[#1B4332]/65 px-1">
+                Collections
+              </div>
+              <button
+                type="button"
+                onClick={() => navigateToTab('cities')}
+                className={`w-full text-left p-4 rounded-2xl border transition flex items-center justify-between gap-3 ${
+                  activeTab === 'cities'
+                    ? 'bg-[#1B4332] text-white border-[#1B4332]'
+                    : 'bg-[#FAF8F5] hover:border-[#C85A32] border-[#1B4332]/15 text-[#1B4332]'
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 ${
+                      activeTab === 'cities' ? 'bg-white/15 text-[#D4A373]' : 'bg-white text-[#C85A32]'
+                    }`}
+                  >
+                    <Building2 className="w-5 h-5" aria-hidden="true" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-serif font-bold text-base">Top 50 U.S. Cities</span>
+                      <span
+                        className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                          activeTab === 'cities' ? 'bg-white/15 text-[#D4A373]' : 'bg-[#D4A373]/25 text-[#1B4332]'
+                        }`}
+                      >
+                        1/3 of Field Score
+                      </span>
+                    </div>
+                    <div className={`text-xs mt-0.5 tabular-nums ${activeTab === 'cities' ? 'text-white/80' : 'text-[#1F2933]/70'}`}>
+                      50 largest U.S. metro areas (MSAs) · {visitedCitiesCount}/50 visited
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <ProgressRing
+                    value={visitedCitiesCount}
+                    total={50}
+                    color={activeTab === 'cities' ? '#D4A373' : '#C85A32'}
+                    size={30}
+                  />
+                  <ChevronRight className="w-4 h-4 opacity-70" aria-hidden="true" />
+                </div>
+              </button>
+            </div>
+
+            <div className="space-y-2 pt-1">
+              <div className="text-[10px] font-bold uppercase tracking-widest text-[#1B4332]/65 px-1">
+                Tools & Account
+              </div>
+              <button
+                type="button"
+                onClick={() => navigateToTab('optimizer')}
+                className={`w-full text-left p-4 rounded-2xl border transition flex items-center justify-between gap-3 ${
+                  activeTab === 'optimizer'
+                    ? 'bg-[#1B4332] text-white border-[#1B4332]'
+                    : 'bg-[#FAF8F5] hover:border-[#C85A32] border-[#1B4332]/10 text-[#1B4332]'
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                      activeTab === 'optimizer' ? 'bg-white/15 text-[#D4A373]' : 'bg-white text-[#C85A32]'
+                    }`}
+                  >
+                    <Sparkles className="w-5 h-5" aria-hidden="true" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-serif font-bold text-base">Trip Optimizer</div>
+                    <div className={`text-xs ${activeTab === 'optimizer' ? 'text-white/80' : 'text-[#1F2933]/70'}`}>
+                      Build tailored weekend briefs & points strategies
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 opacity-70 shrink-0" aria-hidden="true" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => navigateToTab('profile')}
+                className={`w-full text-left p-4 rounded-2xl border transition flex items-center justify-between gap-3 ${
+                  activeTab === 'profile'
+                    ? 'bg-[#1B4332] text-white border-[#1B4332]'
+                    : 'bg-[#FAF8F5] hover:border-[#C85A32] border-[#1B4332]/10 text-[#1B4332]'
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                      activeTab === 'profile' ? 'bg-white/15 text-[#D4A373]' : 'bg-white text-[#C85A32]'
+                    }`}
+                  >
+                    <User className="w-5 h-5" aria-hidden="true" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-serif font-bold text-base">Profile & Backup</div>
+                    <div className={`text-xs truncate ${activeTab === 'profile' ? 'text-white/80' : 'text-[#1F2933]/70'}`}>
+                      {currentUserProfile.name} ({currentUserProfile.handle}) · Export/Import JSON
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 opacity-70 shrink-0" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* State Detail Drawer */}
       {selectedState && (
         <div
           className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
-          onClick={() => setSelectedState(null)}
+          onClick={closeStateDrawer}
         >
           <div
+            ref={stateDialogRef}
             role="dialog"
             aria-modal="true"
             aria-labelledby="state-dialog-title"
-            className="w-full sm:max-w-md max-h-[88vh] overflow-y-auto bg-white rounded-t-3xl sm:rounded-3xl p-6 pb-safe space-y-4 shadow-2xl"
+            className="w-full sm:max-w-md max-h-[88vh] overflow-y-auto bg-white rounded-t-3xl sm:rounded-3xl p-6 pb-modal-safe space-y-4 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="w-10 h-1 rounded-full bg-[#1B4332]/20 mx-auto -mt-2 sm:hidden" aria-hidden="true" />
@@ -1312,7 +2242,7 @@ export default function App() {
               <button
                 ref={stateCloseRef}
                 type="button"
-                onClick={() => setSelectedState(null)}
+                onClick={closeStateDrawer}
                 aria-label="Close state details"
                 className="w-10 h-10 rounded-full bg-[#FAF8F5] text-[#1B4332] flex items-center justify-center"
               >
@@ -1325,21 +2255,19 @@ export default function App() {
             </p>
 
             <div className="grid grid-cols-3 gap-2">
-              {['visited', 'next', 'remaining'].map((st) => {
-                const active = (data.states[selectedState.code]?.status || 'remaining') === st;
+              {STATE_STATUS_OPTIONS.map((opt) => {
+                const active = (data.states[selectedState.code]?.status || 'remaining') === opt.id;
                 return (
                   <button
-                    key={st}
+                    key={opt.id}
                     type="button"
                     aria-pressed={active}
-                    onClick={() => updateStateStatus(selectedState.code, st)}
-                    className={`min-h-[44px] py-2.5 rounded-xl text-xs font-semibold capitalize border transition ${
-                      active
-                        ? 'bg-[#1B4332] text-white border-[#1B4332]'
-                        : 'bg-[#FAF8F5] text-[#1B4332] border-[#1B4332]/15'
+                    onClick={() => updateStateStatus(selectedState.code, opt.id)}
+                    className={`min-h-[44px] py-2.5 rounded-xl text-xs font-semibold border transition ${
+                      active ? opt.activeClass : 'bg-[#FAF8F5] text-[#1B4332] border-[#1B4332]/15'
                     }`}
                   >
-                    {st}
+                    {opt.label}
                   </button>
                 );
               })}
@@ -1355,8 +2283,10 @@ export default function App() {
               <textarea
                 id="state-trip-notes"
                 rows={3}
-                value={data.states[selectedState.code]?.notes || ''}
-                onChange={(e) => updateStateNotes(selectedState.code, e.target.value)}
+                maxLength={2000}
+                value={stateNoteDraft}
+                onChange={(e) => handleStateNoteChange(e.target.value)}
+                onBlur={() => commitStateNotes(selectedState.code, stateNoteDraft)}
                 placeholder="Cities visited, favorite roasters, hikes..."
                 className="w-full p-3 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-sm focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
               />
@@ -1365,21 +2295,23 @@ export default function App() {
         </div>
       )}
 
-      {/* Toast */}
+      {/* Toast (Top on mobile while bulk bar is open so it never overlaps multi-row bulk controls) */}
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-20 lg:bottom-6 right-4 z-50 bg-[#1B4332] text-white px-4 py-3 rounded-2xl shadow-xl flex items-center gap-3 text-sm"
+          className={`fixed inset-x-4 sm:left-auto sm:right-6 sm:max-w-md z-50 bg-[#1B4332] text-white px-4 py-3 rounded-2xl shadow-xl flex items-center justify-between gap-3 text-sm ${
+            anyBulkBarOpen ? 'top-20 lg:top-auto lg:bottom-24' : 'bottom-above-nav lg:bottom-6'
+          }`}
         >
           <span>{toast.message}</span>
           {toast.withUndo && (
             <button
               type="button"
-              onClick={undoPreset}
-              className="px-2.5 py-1 rounded-lg bg-[#C85A32] text-white text-xs font-semibold flex items-center gap-1"
+              onClick={handleUndo}
+              className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#C85A32] hover:bg-[#b54e29] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0"
             >
-              <RotateCcw className="w-3 h-3" aria-hidden="true" /> Undo
+              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" /> Undo
             </button>
           )}
         </div>
@@ -1390,8 +2322,8 @@ export default function App() {
         className="lg:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur-md border-t border-[#1B4332]/10 pb-safe"
         aria-label="Mobile navigation"
       >
-        <div className="grid grid-cols-5 px-1 pt-2">
-          {MOBILE_TABS.map((tab) => {
+        <div className="grid grid-cols-4 px-1 pt-2">
+          {PRIMARY_TABS.map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
             return (
@@ -1399,16 +2331,33 @@ export default function App() {
                 key={tab.id}
                 type="button"
                 aria-current={active ? 'page' : undefined}
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => navigateToTab(tab.id)}
                 className={`min-h-[44px] flex flex-col items-center justify-center py-1 gap-1 text-[11px] font-semibold ${
                   active ? 'text-[#C85A32]' : 'text-[#1B4332]/70'
                 }`}
               >
                 <Icon className="w-5 h-5" aria-hidden="true" />
-                {tab.label}
+                {tab.shortLabel}
               </button>
             );
           })}
+          <button
+            type="button"
+            aria-expanded={moreMenuOpen}
+            aria-haspopup="dialog"
+            onClick={() => setMoreMenuOpen(true)}
+            className={`min-h-[44px] flex flex-col items-center justify-center py-1 gap-1 text-[11px] font-semibold relative ${
+              isMoreSectionActive ? 'text-[#C85A32]' : 'text-[#1B4332]/70'
+            }`}
+          >
+            <span className="relative">
+              <Menu className="w-5 h-5" aria-hidden="true" />
+              {isMoreSectionActive && (
+                <span className="w-2 h-2 rounded-full bg-[#C85A32] absolute -top-0.5 -right-1" aria-hidden="true" />
+              )}
+            </span>
+            {activeMoreLabel}
+          </button>
         </div>
       </nav>
     </div>

@@ -10,11 +10,21 @@
   }
 }
 
-.pb-safe {
-  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
-}
+@layer utilities {
+  .pb-safe {
+    padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
+  }
 
-.topo-bg {
-  background-image: radial-gradient(rgba(212, 163, 115, 0.16) 1px, transparent 1px);
-  background-size: 20px 20px;
+  .pb-modal-safe {
+    padding-bottom: max(1.5rem, env(safe-area-inset-bottom, 0px));
+  }
+
+  .bottom-above-nav {
+    bottom: calc(4.75rem + env(safe-area-inset-bottom, 0px));
+  }
+
+  .topo-bg {
+    background-image: radial-gradient(rgba(212, 163, 115, 0.16) 1px, transparent 1px);
+    background-size: 20px 20px;
+  }
 }

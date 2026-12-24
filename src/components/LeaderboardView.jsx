@@ -1,9 +1,10 @@
-import React, { useState, useMemo, useEffect, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import {
   Trophy,
   Users,
   Map,
   Trees,
+  Building2,
   Search,
   UserPlus,
   UserCheck,
@@ -16,28 +17,39 @@ import {
   Eye,
   EyeOff,
   Award,
-  Plus,
   Check,
   Trash2,
   Compass,
   ChevronRight,
   Info,
+  Bookmark,
+  ClipboardPaste,
 } from 'lucide-react';
 import { US_STATES } from '../data/statesData';
 import { NATIONAL_PARKS } from '../data/parksData';
+import { TOP_50_CITIES } from '../data/citiesData';
 import {
   TOTAL_STATES,
   TOTAL_PARKS,
+  TOTAL_CITIES,
   computeExplorerScore,
-  getExplorerTier,
+  getTierFromScore,
   encodePassportCode,
   decodePassportCode,
 } from '../data/communityData';
+import { useDialogModal } from '../hooks/useDialogModal';
 
 const METRIC_TABS = [
   { id: 'combined', label: 'All-Around', icon: Award },
   { id: 'states', label: '50 States', icon: Map },
   { id: 'parks', label: '63 Parks', icon: Trees },
+  { id: 'cities', label: '50 Cities', icon: Building2 },
+];
+
+const COMPARE_CATEGORY_TABS = [
+  { id: 'states', label: 'States', icon: Map },
+  { id: 'parks', label: 'Parks', icon: Trees },
+  { id: 'cities', label: 'Cities', icon: Building2 },
 ];
 
 const INITIAL_CHIP_LIMIT = 12;
@@ -54,18 +66,47 @@ function getInitials(name) {
 function getMetricValue(entry, metric) {
   if (metric === 'states') return entry.statesCount;
   if (metric === 'parks') return entry.parksCount;
+  if (metric === 'cities') return entry.citiesCount;
   return entry.combinedScore;
 }
 
 function assignCompetitionRanks(list, metric) {
   const sorted = [...list].sort((a, b) => {
     if (metric === 'states') {
-      return b.statesCount - a.statesCount || b.parksCount - a.parksCount || a.name.localeCompare(b.name);
+      return (
+        b.statesCount - a.statesCount ||
+        b.parksCount - a.parksCount ||
+        b.citiesCount - a.citiesCount ||
+        a.name.localeCompare(b.name) ||
+        a.id.localeCompare(b.id)
+      );
     }
     if (metric === 'parks') {
-      return b.parksCount - a.parksCount || b.statesCount - a.statesCount || a.name.localeCompare(b.name);
+      return (
+        b.parksCount - a.parksCount ||
+        b.statesCount - a.statesCount ||
+        b.citiesCount - a.citiesCount ||
+        a.name.localeCompare(b.name) ||
+        a.id.localeCompare(b.id)
+      );
     }
-    return b.combinedScore - a.combinedScore || b.statesCount - a.statesCount || a.name.localeCompare(b.name);
+    if (metric === 'cities') {
+      return (
+        b.citiesCount - a.citiesCount ||
+        b.statesCount - a.statesCount ||
+        b.parksCount - a.parksCount ||
+        a.name.localeCompare(b.name) ||
+        a.id.localeCompare(b.id)
+      );
+    }
+    return (
+      b.combinedScore - a.combinedScore ||
+      b.statesCount - a.statesCount ||
+      b.parksCount - a.parksCount ||
+      b.citiesCount - a.citiesCount ||
+      a.name.localeCompare(b.name) ||
+      a.id.localeCompare(b.id)
+    );
   });
 
   let prevValue = null;
@@ -100,9 +141,7 @@ function ChipSection({
         <p className="text-xs text-[#1F2933]/70">{emptyText}</p>
       ) : (
         <>
-          <div className="flex flex-wrap gap-2">
-            {shown.map(renderChip)}
-          </div>
+          <div className="flex flex-wrap gap-2">{shown.map(renderChip)}</div>
           {hiddenCount > 0 && (
             <button
               type="button"
@@ -127,7 +166,7 @@ function ChipSection({
   );
 }
 
-export default function LeaderboardView({
+const LeaderboardView = React.memo(function LeaderboardView({
   currentUserProfile,
   explorers,
   followingIds,
@@ -138,25 +177,29 @@ export default function LeaderboardView({
   onToggleVisibility,
   onToggleStateNext,
   onTogglePark,
+  onToggleCity,
   onNavigateTab,
   showToast,
 }) {
-  const [metric, setMetric] = useState('combined'); // 'combined' | 'states' | 'parks'
-  const [scope, setScope] = useState('all'); // 'all' | 'following'
-  const [showSampleExplorers, setShowSampleExplorers] = useState(true);
+  const [metric, setMetric] = useState('combined');
+  const [scope, setScope] = useState('all');
   const [search, setSearch] = useState('');
   const [compareTargetId, setCompareTargetId] = useState(null);
-  const [compareTab, setCompareTab] = useState('states'); // 'states' | 'parks'
+  const [compareTab, setCompareTab] = useState('states');
   const [expandedSections, setExpandedSections] = useState({});
   const [showShareModal, setShowShareModal] = useState(false);
+  const [focusImportOnOpen, setFocusImportOnOpen] = useState(false);
   const [importCode, setImportCode] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
   const [showPrivacyNote, setShowPrivacyNote] = useState(false);
 
   const copyTimerRef = useRef(null);
+  const heroShareBtnRef = useRef(null);
+  const compareDialogRef = useRef(null);
   const compareCloseRef = useRef(null);
+  const shareDialogRef = useRef(null);
   const shareCloseRef = useRef(null);
-  const triggerRef = useRef(null);
+  const importTextareaRef = useRef(null);
 
   const followingSet = useMemo(() => new Set(followingIds), [followingIds]);
   const nextStateSet = useMemo(() => new Set(nextStateCodes), [nextStateCodes]);
@@ -168,51 +211,96 @@ export default function LeaderboardView({
     () => new Set(currentUserProfile.visitedParks),
     [currentUserProfile.visitedParks]
   );
+  const myCitiesSet = useMemo(
+    () => new Set(currentUserProfile.visitedCities),
+    [currentUserProfile.visitedCities]
+  );
 
   const isZeroState =
     currentUserProfile.visitedStates.length === 0 &&
-    currentUserProfile.visitedParks.length === 0;
+    currentUserProfile.visitedParks.length === 0 &&
+    currentUserProfile.visitedCities.length === 0;
 
-  // Normalize all explorers with safe arrays & computed metrics
-  const enrichedAll = useMemo(() => {
-    return explorers.map((ex) => {
+  // Single-pass enrichment + overlap precomputation (avoids O(E*N) loops inside JSX render)
+  const { enrichedAll, otherExplorersCount, activeFollowingCount, followingPool, overlapById } = useMemo(() => {
+    const list = [];
+    const following = [];
+    const overlaps = new Map();
+    let others = 0;
+    let followedCount = 0;
+
+    for (let i = 0; i < explorers.length; i++) {
+      const ex = explorers[i];
       const safeStates = Array.isArray(ex.visitedStates) ? ex.visitedStates : [];
       const safeParks = Array.isArray(ex.visitedParks) ? ex.visitedParks : [];
+      const safeCities = Array.isArray(ex.visitedCities) ? ex.visitedCities : [];
       const statesCount = safeStates.length;
       const parksCount = safeParks.length;
-      const combinedScore = computeExplorerScore(statesCount, parksCount);
-      const tier = getExplorerTier(statesCount, parksCount);
-      return {
+      const citiesCount = safeCities.length;
+      const combinedScore = computeExplorerScore(statesCount, parksCount, citiesCount);
+      const tier = getTierFromScore(combinedScore);
+
+      const enriched = {
         ...ex,
         visitedStates: safeStates,
         visitedParks: safeParks,
+        visitedCities: safeCities,
         statesCount,
         parksCount,
+        citiesCount,
         combinedScore,
         tier,
       };
-    });
-  }, [explorers]);
+      list.push(enriched);
 
-  // Pool respecting sample toggle
-  const activePool = useMemo(
-    () => (showSampleExplorers ? enrichedAll : enrichedAll.filter((ex) => !ex.isSeed)),
-    [enrichedAll, showSampleExplorers]
-  );
-
-  // Count of actually visible followed explorers in activePool
-  const activeFollowingCount = useMemo(
-    () => activePool.filter((ex) => !ex.isCurrentUser && followingSet.has(ex.id)).length,
-    [activePool, followingSet]
-  );
-
-  // Scoped pool (Everyone vs Following circle) for truthful ranking
-  const scopedPool = useMemo(() => {
-    if (scope === 'following') {
-      return activePool.filter((ex) => ex.isCurrentUser || followingSet.has(ex.id));
+      const isFollowed = !ex.isCurrentUser && followingSet.has(ex.id);
+      if (!ex.isCurrentUser) {
+        others++;
+        let sharedStates = 0;
+        for (let j = 0; j < statesCount; j++) {
+          if (myStatesSet.has(safeStates[j])) sharedStates++;
+        }
+        let sharedParks = 0;
+        for (let j = 0; j < parksCount; j++) {
+          if (myParksSet.has(safeParks[j])) sharedParks++;
+        }
+        let sharedCities = 0;
+        for (let j = 0; j < citiesCount; j++) {
+          if (myCitiesSet.has(safeCities[j])) sharedCities++;
+        }
+        overlaps.set(ex.id, {
+          sharedStates,
+          newStates: statesCount - sharedStates,
+          sharedParks,
+          newParks: parksCount - sharedParks,
+          sharedCities,
+          newCities: citiesCount - sharedCities,
+        });
+      }
+      if (isFollowed) followedCount++;
+      if (ex.isCurrentUser || isFollowed) following.push(enriched);
     }
-    return activePool;
-  }, [activePool, scope, followingSet]);
+
+    return {
+      enrichedAll: list,
+      otherExplorersCount: others,
+      activeFollowingCount: followedCount,
+      followingPool: following,
+      overlapById: overlaps,
+    };
+  }, [explorers, followingSet, myStatesSet, myParksSet, myCitiesSet]);
+
+  const isSoloBoard = otherExplorersCount === 0;
+
+  // Auto-reset search & scope when board becomes solo so user is never trapped with hidden controls
+  useEffect(() => {
+    if (isSoloBoard) {
+      setSearch('');
+      setScope('all');
+    }
+  }, [isSoloBoard]);
+
+  const scopedPool = scope === 'following' ? followingPool : enrichedAll;
 
   const rankedScoped = useMemo(
     () => assignCompetitionRanks(scopedPool, metric),
@@ -225,7 +313,6 @@ export default function LeaderboardView({
   );
   const myEntry = myIndex >= 0 ? rankedScoped[myIndex] : null;
 
-  // Nearest explorer strictly ahead on the active metric (handles competition ties accurately)
   const nextAhead = useMemo(() => {
     if (!myEntry || myIndex <= 0) return null;
     const myVal = getMetricValue(myEntry, metric);
@@ -253,11 +340,18 @@ export default function LeaderboardView({
     [compareTargetId, enrichedAll]
   );
 
-  // Single-pass comparison partitioning (states & parks)
+  // Clean up stale compareTargetId if the target was removed externally
+  useEffect(() => {
+    if (compareTargetId && !compareTarget) {
+      setCompareTargetId(null);
+    }
+  }, [compareTargetId, compareTarget]);
+
   const comparison = useMemo(() => {
     if (!compareTarget) return null;
     const theirStates = new Set(compareTarget.visitedStates);
     const theirParks = new Set(compareTarget.visitedParks);
+    const theirCities = new Set(compareTarget.visitedCities);
 
     const sharedStates = [];
     const onlyThemStates = [];
@@ -270,8 +364,6 @@ export default function LeaderboardView({
       else if (!inMe && inThem) onlyThemStates.push(s);
       else if (inMe && !inThem) onlyMeStates.push(s);
     }
-    // Surface nonstop-from-TPA/PIE states first in discovery list
-    onlyThemStates.sort((a, b) => Number(b.nonstop) - Number(a.nonstop) || a.name.localeCompare(b.name));
 
     const sharedParks = [];
     const onlyThemParks = [];
@@ -285,6 +377,18 @@ export default function LeaderboardView({
       else if (inMe && !inThem) onlyMeParks.push(p);
     }
 
+    const sharedCities = [];
+    const onlyThemCities = [];
+    const onlyMeCities = [];
+    for (let i = 0; i < TOP_50_CITIES.length; i++) {
+      const c = TOP_50_CITIES[i];
+      const inMe = myCitiesSet.has(c.id);
+      const inThem = theirCities.has(c.id);
+      if (inMe && inThem) sharedCities.push(c);
+      else if (!inMe && inThem) onlyThemCities.push(c);
+      else if (inMe && !inThem) onlyMeCities.push(c);
+    }
+
     return {
       sharedStates,
       onlyThemStates,
@@ -292,58 +396,55 @@ export default function LeaderboardView({
       sharedParks,
       onlyThemParks,
       onlyMeParks,
+      sharedCities,
+      onlyThemCities,
+      onlyMeCities,
     };
-  }, [compareTarget, myStatesSet, myParksSet]);
+  }, [compareTarget, myStatesSet, myParksSet, myCitiesSet]);
 
+  // Lazy Passport Code generation: only compute in render while Share modal is open
   const myPassportCode = useMemo(
-    () => encodePassportCode(currentUserProfile),
-    [currentUserProfile]
+    () => (showShareModal ? encodePassportCode(currentUserProfile) : ''),
+    [showShareModal, currentUserProfile]
   );
 
-  // Live decode preview while typing/pasting a friend's code
   const importPreview = useMemo(() => {
     const trimmed = importCode.trim();
     if (!trimmed) return { status: 'empty', profile: null };
     const decoded = decodePassportCode(trimmed);
     if (!decoded) return { status: 'invalid', profile: null };
-    if (decoded.handle.toLowerCase() === currentUserProfile.handle.toLowerCase()) {
+    const decodedHandleLower = decoded.handle.toLowerCase();
+    if (decodedHandleLower === currentUserProfile.handle.toLowerCase()) {
       return { status: 'self', profile: decoded };
+    }
+    const localMatch = explorers.some(
+      (ex) => ex.isLocalAccount && !ex.isCurrentUser && ex.handle.toLowerCase() === decodedHandleLower
+    );
+    if (localMatch) {
+      return { status: 'local_exists', profile: decoded };
     }
     const isUpdate = explorers.some((ex) => ex.isImportedFriend && ex.id === decoded.id);
     return { status: isUpdate ? 'update' : 'valid', profile: decoded };
   }, [importCode, currentUserProfile.handle, explorers]);
 
-  // Modal Escape key, body scroll lock, and focus management
-  const anyModalOpen = Boolean(compareTarget || showShareModal);
+  const closeCompare = useCallback(() => setCompareTargetId(null), []);
+  const closeShare = useCallback(() => setShowShareModal(false), []);
 
-  useEffect(() => {
-    if (!anyModalOpen) return undefined;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
+  useDialogModal({
+    isOpen: Boolean(compareTarget) && !showShareModal,
+    onClose: closeCompare,
+    dialogRef: compareDialogRef,
+    initialFocusRef: compareCloseRef,
+    fallbackFocusRef: heroShareBtnRef,
+  });
 
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape') {
-        if (showShareModal) setShowShareModal(false);
-        else if (compareTargetId) setCompareTargetId(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.body.style.overflow = prevOverflow;
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [anyModalOpen, showShareModal, compareTargetId]);
-
-  useEffect(() => {
-    if (showShareModal) {
-      shareCloseRef.current?.focus();
-    } else if (compareTargetId) {
-      compareCloseRef.current?.focus();
-    } else if (triggerRef.current) {
-      triggerRef.current.focus();
-      triggerRef.current = null;
-    }
-  }, [showShareModal, compareTargetId]);
+  useDialogModal({
+    isOpen: showShareModal,
+    onClose: closeShare,
+    dialogRef: shareDialogRef,
+    initialFocusRef: focusImportOnOpen ? importTextareaRef : shareCloseRef,
+    fallbackFocusRef: heroShareBtnRef,
+  });
 
   useEffect(() => {
     return () => {
@@ -351,33 +452,35 @@ export default function LeaderboardView({
     };
   }, []);
 
-  const openComparison = (explorer, e) => {
-    triggerRef.current = e?.currentTarget || document.activeElement;
+  const openComparison = (explorer) => {
     setCompareTargetId(explorer.id);
-    setCompareTab(metric === 'parks' ? 'parks' : 'states');
+    setCompareTab(metric === 'parks' ? 'parks' : metric === 'cities' ? 'cities' : 'states');
     setExpandedSections({});
   };
 
-  const openShareModal = (e) => {
-    triggerRef.current = e?.currentTarget || document.activeElement;
+  const openShareModal = (focusPaste = false) => {
+    setFocusImportOnOpen(focusPaste);
     setShowShareModal(true);
   };
 
   const handleCopyPassport = async () => {
-    if (!myPassportCode) return;
+    const code = myPassportCode || encodePassportCode(currentUserProfile);
+    if (!code) return;
     try {
       if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
-      await navigator.clipboard.writeText(myPassportCode);
+      await navigator.clipboard.writeText(code);
       setCopiedCode(true);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopiedCode(false), 1800);
+      showToast('Passport Code copied — send it to a friend to compare!');
     } catch {
-      showToast('Could not copy automatically — select and copy the code directly.');
+      showToast('Could not copy automatically — open Share / Add Friend to copy directly.');
     }
   };
 
   const handleNativeShare = async () => {
-    const shareText = `Compare our 50-State & 63 National Parks progress on Roam50! Paste my Passport Code in the Explorers tab:\n\n${myPassportCode}`;
+    const code = myPassportCode || encodePassportCode(currentUserProfile);
+    const shareText = `Compare our 50 States, 63 National Parks & Top 50 Cities on Roam50! Paste this message in the Explorers tab:\n\n${code}`;
     if (navigator.share) {
       try {
         await navigator.share({
@@ -398,6 +501,10 @@ export default function LeaderboardView({
       showToast("That's your own Passport Code — share it with a friend instead!");
       return;
     }
+    if (importPreview.status === 'local_exists') {
+      showToast(`${importPreview.profile.name} is already listed via their account on this device.`);
+      return;
+    }
     if (!importPreview.profile) {
       showToast('Invalid Roam50 Passport Code. Ask your friend to copy it again.');
       return;
@@ -413,12 +520,20 @@ export default function LeaderboardView({
     );
   };
 
+  const isEmptyFollowingScope = !isSoloBoard && scope === 'following' && activeFollowingCount === 0;
+
   const metricGapText = useMemo(() => {
     if (!currentUserProfile.isPublic) {
       return 'Private Mode is on — only you can see your stats here.';
     }
+    if (isSoloBoard) {
+      return 'Add friends & family with a Roam50 Passport Code or sign in with another account on this device to compare.';
+    }
+    if (isEmptyFollowingScope) {
+      return 'Follow explorers from Everyone or add a friend’s Passport Code to build your circle.';
+    }
     if (!myEntry) {
-      return 'Tap any explorer below to compare states & National Parks.';
+      return 'Tap any explorer below to compare states, National Parks, and Top 50 cities.';
     }
     if (!nextAhead) {
       return scope === 'following'
@@ -437,12 +552,18 @@ export default function LeaderboardView({
         ? `Tied on parks with ${nextAhead.name} (#${nextAhead.rank})`
         : `${diff} ${diff === 1 ? 'park' : 'parks'} behind ${nextAhead.name} (#${nextAhead.rank})`;
     }
+    if (metric === 'cities') {
+      const diff = nextAhead.citiesCount - myEntry.citiesCount;
+      return diff <= 0
+        ? `Tied on cities with ${nextAhead.name} (#${nextAhead.rank})`
+        : `${diff} ${diff === 1 ? 'city' : 'cities'} behind ${nextAhead.name} (#${nextAhead.rank})`;
+    }
     const rawDiff = Math.round((nextAhead.combinedScore - myEntry.combinedScore) * 10) / 10;
     if (rawDiff <= 0) {
       return `Tied on score with ${nextAhead.name} (#${nextAhead.rank})`;
     }
     return `${rawDiff}% behind ${nextAhead.name} (#${nextAhead.rank})`;
-  }, [currentUserProfile.isPublic, myEntry, nextAhead, metric, scope]);
+  }, [currentUserProfile.isPublic, isSoloBoard, isEmptyFollowingScope, myEntry, nextAhead, metric, scope]);
 
   const toggleSection = (key) => {
     setExpandedSections((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -461,8 +582,13 @@ export default function LeaderboardView({
               <>
                 <h2 className="font-serif text-3xl font-bold">Ready for Your First Stamp?</h2>
                 <p className="text-sm text-[#FAF8F5]/85 max-w-2xl">
-                  Log your visited states or National Parks to see your place on the Field Board—or tap any explorer below for trip inspiration.
+                  Log your visited states, National Parks, or Top 50 cities, then exchange Passport Codes with friends & family to compare journeys.
                 </p>
+              </>
+            ) : isSoloBoard || isEmptyFollowingScope ? (
+              <>
+                <h2 className="font-serif text-3xl font-bold">Your Explorers Circle</h2>
+                <p className="text-sm text-[#FAF8F5]/85 max-w-2xl">{metricGapText}</p>
               </>
             ) : (
               <>
@@ -474,7 +600,7 @@ export default function LeaderboardView({
                     : 'Explorers Field Board'}
                 </h2>
                 <p className="text-sm text-[#FAF8F5]/85">
-                  {metricGapText} · Tap any traveler card to compare passports side-by-side.
+                  {metricGapText} · Click any traveler card or Compare to see states, parks & cities side-by-side.
                 </p>
               </>
             )}
@@ -504,8 +630,9 @@ export default function LeaderboardView({
               {currentUserProfile.isPublic ? 'On This Board' : 'Private Mode'}
             </button>
             <button
+              ref={heroShareBtnRef}
               type="button"
-              onClick={openShareModal}
+              onClick={() => openShareModal(false)}
               className="min-h-[44px] px-4 py-2.5 rounded-xl bg-[#C85A32] hover:bg-[#b54e29] text-white text-xs font-semibold flex items-center gap-2 transition"
             >
               <Share2 className="w-4 h-4" aria-hidden="true" /> Share / Add Friend
@@ -513,10 +640,10 @@ export default function LeaderboardView({
           </div>
         </div>
 
-        {/* Local-first Privacy & Transparency Disclosure */}
+        {/* Privacy Disclosure */}
         <div className="pt-2 border-t border-white/15 flex flex-wrap items-center justify-between gap-2 text-xs text-[#FAF8F5]/75">
           <span>
-            Saved locally on this device · Sample explorers are labeled so you can explore comparisons anytime.
+            Real explorers only · Field Score averages your 50 States, 63 Parks & Top 50 Cities progress.
           </span>
           <button
             type="button"
@@ -530,10 +657,10 @@ export default function LeaderboardView({
 
         {showPrivacyNote && (
           <div className="rounded-2xl bg-white/10 p-3.5 text-xs text-[#FAF8F5]/90 leading-relaxed">
-            Your Roam50 trips stay in your browser on this device. <strong>On This Board</strong> lets other accounts
-            signed in on this browser compare totals with you; <strong>Private Mode</strong> keeps your profile hidden
-            from them. Shared Passport Codes include only your display name, handle, home airport, and visited state/park
-            codes—never your email or personal trip notes.
+            Your Roam50 trips stay saved locally in your browser. <strong>On This Board</strong> lets other accounts
+            signed in on this browser compare totals with you; <strong>Private Mode</strong> hides your profile from
+            them. Shared Passport Codes include only your display name, handle, optional home airport, and visited
+            state/park/city codes—never your email or personal trip notes.
           </div>
         )}
       </section>
@@ -546,12 +673,15 @@ export default function LeaderboardView({
               <EyeOff className="w-4 h-4" aria-hidden="true" />
             </div>
             <div>
-              <div className="text-sm font-bold text-[#1B4332]">
+              <div className="text-sm font-bold text-[#1B4332] tabular-nums">
                 Private Mode Active · {currentUserProfile.visitedStates.length}/{TOTAL_STATES} States ·{' '}
-                {currentUserProfile.visitedParks.length}/{TOTAL_PARKS} Parks
+                {currentUserProfile.visitedParks.length}/{TOTAL_PARKS} Parks ·{' '}
+                {currentUserProfile.visitedCities.length}/{TOTAL_CITIES} Cities
               </div>
               <p className="text-xs text-[#1F2933]/75">
-                You can still browse and compare passports with anyone below without appearing on the board.
+                {isSoloBoard
+                  ? 'Your profile is hidden from other accounts on this device. You can still paste friends’ codes below.'
+                  : 'You can still compare passports with friends below without appearing on the board.'}
               </p>
             </div>
           </div>
@@ -565,13 +695,12 @@ export default function LeaderboardView({
         </section>
       )}
 
-      {/* Controls: Clearly Separated Metric Group, Scope Group, Sample Toggle & Search */}
-      <section className="flex flex-col gap-3">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      {/* Controls: Shown once at least one other explorer is on the board */}
+      {!isSoloBoard && (
+        <section className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2.5">
-            {/* Metric Segmented Control */}
             <div
-              className="inline-flex items-center bg-white p-1 rounded-2xl border border-[#1B4332]/15"
+              className="inline-flex flex-wrap items-center bg-white p-1 rounded-2xl border border-[#1B4332]/15"
               role="group"
               aria-label="Ranking metric"
             >
@@ -584,7 +713,7 @@ export default function LeaderboardView({
                     type="button"
                     aria-pressed={active}
                     onClick={() => setMetric(tab.id)}
-                    className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition ${
+                    className={`min-h-[40px] px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition ${
                       active ? 'bg-[#1B4332] text-white' : 'text-[#1B4332] hover:bg-[#FAF8F5]'
                     }`}
                   >
@@ -595,7 +724,6 @@ export default function LeaderboardView({
               })}
             </div>
 
-            {/* Scope Segmented Control */}
             <div
               className="inline-flex items-center bg-white p-1 rounded-2xl border border-[#1B4332]/15"
               role="group"
@@ -609,7 +737,7 @@ export default function LeaderboardView({
                   scope === 'all' ? 'bg-[#C85A32] text-white' : 'text-[#1B4332] hover:bg-[#FAF8F5]'
                 }`}
               >
-                Everyone ({activePool.length})
+                Everyone ({enrichedAll.length})
               </button>
               <button
                 type="button"
@@ -622,17 +750,6 @@ export default function LeaderboardView({
                 Following ({activeFollowingCount})
               </button>
             </div>
-
-            {/* Sample Explorers Toggle */}
-            <label className="min-h-[44px] px-3.5 py-2 rounded-2xl bg-white border border-[#1B4332]/15 text-xs font-semibold text-[#1B4332] inline-flex items-center gap-2 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={showSampleExplorers}
-                onChange={(e) => setShowSampleExplorers(e.target.checked)}
-                className="w-4 h-4 accent-[#1B4332]"
-              />
-              Show sample explorers
-            </label>
           </div>
 
           <div className="relative w-full lg:w-64">
@@ -646,24 +763,24 @@ export default function LeaderboardView({
               className="w-full min-h-[44px] pl-10 pr-4 py-2 rounded-2xl bg-white border border-[#1B4332]/15 text-sm focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
             />
           </div>
-        </div>
-      </section>
+        </section>
+      )}
 
       {/* Leaderboard List */}
       <section className="space-y-3" aria-label="Explorer rankings">
-        {scope === 'following' && activeFollowingCount === 0 && !search.trim() ? (
+        {isEmptyFollowingScope && !search.trim() ? (
           <div className="bg-white rounded-3xl p-8 sm:p-10 border border-dashed border-[#1B4332]/20 text-center space-y-4">
             <Users className="w-9 h-9 text-[#1B4332]/35 mx-auto" aria-hidden="true" />
             <div className="space-y-1">
-              <p className="font-serif text-xl font-bold text-[#1B4332]">Your Travel Circle is Ready</p>
+              <p className="font-serif text-xl font-bold text-[#1B4332]">No Followed Explorers Yet</p>
               <p className="text-xs text-[#1F2933]/75 max-w-md mx-auto">
-                Follow explorers from the board or add a real friend with their Roam50 Passport Code to compare your circle side-by-side.
+                Follow explorers from Everyone or add a friend’s Roam50 Passport Code to build your personal travel circle.
               </p>
             </div>
             <div className="flex flex-wrap justify-center gap-2.5">
               <button
                 type="button"
-                onClick={openShareModal}
+                onClick={() => openShareModal(true)}
                 className="min-h-[44px] px-4 py-2.5 rounded-xl bg-[#C85A32] text-white text-xs font-semibold"
               >
                 Add a Friend’s Passport Code
@@ -673,131 +790,181 @@ export default function LeaderboardView({
                 onClick={() => setScope('all')}
                 className="min-h-[44px] px-4 py-2.5 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-[#1B4332] text-xs font-semibold"
               >
-                Browse Explorers to Follow
+                View Everyone
               </button>
             </div>
           </div>
-        ) : visibleExplorers.length === 0 ? (
+        ) : visibleExplorers.length === 0 && search.trim() ? (
           <div className="bg-white rounded-3xl p-10 border border-dashed border-[#1B4332]/20 text-center space-y-3">
             <Users className="w-8 h-8 text-[#1B4332]/30 mx-auto" aria-hidden="true" />
-            <p className="text-sm font-semibold text-[#1B4332]">No explorers match this filter</p>
+            <p className="text-sm font-semibold text-[#1B4332]">No explorers match “{search.trim()}”</p>
             <p className="text-xs text-[#1F2933]/75">
-              Try clearing your search, turning on sample explorers, or adding a friend’s Roam50 Passport Code.
+              Try clearing your search or adding a friend via Passport Code.
             </p>
+            <button
+              type="button"
+              onClick={() => setSearch('')}
+              className="min-h-[40px] px-4 py-2 rounded-xl bg-[#1B4332] text-white text-xs font-semibold"
+            >
+              Clear Search
+            </button>
           </div>
         ) : (
           visibleExplorers.map((ex) => {
             const isFollowing = followingSet.has(ex.id);
             const statePct = Math.min(100, Math.round((ex.statesCount / TOTAL_STATES) * 100));
             const parkPct = Math.min(100, Math.round((ex.parksCount / TOTAL_PARKS) * 100));
-
-            // Warm discovery metrics instead of harsh "+48 ahead"
-            let sharedStatesCount = 0;
-            let newStatesCount = 0;
-            let sharedParksCount = 0;
-            let newParksCount = 0;
-            if (!ex.isCurrentUser) {
-              for (let i = 0; i < ex.visitedStates.length; i++) {
-                if (myStatesSet.has(ex.visitedStates[i])) sharedStatesCount++;
-                else newStatesCount++;
-              }
-              for (let i = 0; i < ex.visitedParks.length; i++) {
-                if (myParksSet.has(ex.visitedParks[i])) sharedParksCount++;
-                else newParksCount++;
-              }
-            }
-
-            const cardInteractiveProps = !ex.isCurrentUser
-              ? {
-                  role: 'button',
-                  tabIndex: 0,
-                  onClick: (e) => openComparison(ex, e),
-                  onKeyDown: (e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      openComparison(ex, e);
-                    }
-                  },
-                  'aria-label': `Compare your passport with ${ex.name}`,
-                }
-              : {};
+            const cityPct = Math.min(100, Math.round((ex.citiesCount / TOTAL_CITIES) * 100));
+            const overlap = overlapById.get(ex.id);
 
             return (
               <div
                 key={ex.id}
-                {...cardInteractiveProps}
+                onClick={!ex.isCurrentUser ? () => openComparison(ex) : undefined}
                 className={`rounded-2xl p-4 sm:p-5 border transition ${
                   ex.isCurrentUser
                     ? 'bg-[#1B4332]/[0.04] border-[#C85A32] shadow-sm'
-                    : 'bg-white border-[#1B4332]/10 hover:border-[#C85A32]/70 hover:shadow-md cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#1B4332]'
+                    : 'bg-white border-[#1B4332]/10 hover:border-[#C85A32]/70 hover:shadow-md cursor-pointer'
                 }`}
               >
-                <div className="flex flex-col lg:flex-row lg:items-center gap-4">
-                  {/* Rank + Identity */}
-                  <div className="flex items-center gap-3.5 min-w-0 flex-1">
-                    <div
-                      className={`w-10 h-10 rounded-xl flex items-center justify-center font-serif font-bold text-sm tabular-nums shrink-0 ${
-                        ex.rank === 1
-                          ? 'bg-[#D4A373] text-[#1B4332]'
-                          : ex.rank === 2
-                          ? 'bg-[#1B4332]/15 text-[#1B4332]'
-                          : ex.rank === 3
-                          ? 'bg-[#C85A32]/20 text-[#C85A32]'
-                          : 'bg-[#FAF8F5] text-[#1B4332]/80'
-                      }`}
-                    >
-                      #{ex.rank}
+                <div className="flex flex-col gap-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    {/* Rank (or Compass when solo) + Identity */}
+                    <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                      {isSoloBoard ? (
+                        <div
+                          className="w-10 h-10 rounded-xl flex items-center justify-center bg-[#1B4332]/10 text-[#1B4332] shrink-0"
+                          aria-hidden="true"
+                        >
+                          <Compass className="w-5 h-5" />
+                        </div>
+                      ) : (
+                        <div
+                          className={`w-10 h-10 rounded-xl flex items-center justify-center font-serif font-bold text-sm tabular-nums shrink-0 ${
+                            ex.rank === 1
+                              ? 'bg-[#D4A373] text-[#1B4332]'
+                              : ex.rank === 2
+                              ? 'bg-[#1B4332]/15 text-[#1B4332]'
+                              : ex.rank === 3
+                              ? 'bg-[#C85A32]/20 text-[#C85A32]'
+                              : 'bg-[#FAF8F5] text-[#1B4332]/80'
+                          }`}
+                        >
+                          #{ex.rank}
+                        </div>
+                      )}
+
+                      <div
+                        className="w-11 h-11 rounded-full flex items-center justify-center text-white font-bold text-sm shrink-0"
+                        style={{ backgroundColor: ex.avatarColor || '#1B4332' }}
+                        aria-hidden="true"
+                      >
+                        {getInitials(ex.name)}
+                      </div>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-serif font-bold text-lg text-[#1B4332] truncate">
+                            {ex.name}
+                          </span>
+                          {ex.isCurrentUser && (
+                            <span className="text-[11px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-[#C85A32] text-white">
+                              You
+                            </span>
+                          )}
+                          {ex.isLocalAccount && !ex.isCurrentUser && (
+                            <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#1B4332]/10 text-[#1B4332]">
+                              This Device
+                            </span>
+                          )}
+                          {ex.isImportedFriend && (
+                            <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#D4A373]/35 text-[#1B4332]">
+                              Friend
+                            </span>
+                          )}
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#1B4332]/[0.07] text-[#1B4332]">
+                            {ex.tier}
+                          </span>
+                        </div>
+                        <div className="text-xs text-[#1F2933]/75 truncate mt-0.5">
+                          {ex.handle}
+                          {ex.homeAirport ? ` · Home: ${ex.homeAirport}` : ''}
+                          {ex.bio ? ` · ${ex.bio}` : ''}
+                        </div>
+                      </div>
                     </div>
 
-                    <div
-                      className="w-11 h-11 rounded-full flex items-center justify-center text-white font-bold text-sm shrink-0"
-                      style={{ backgroundColor: ex.avatarColor || '#1B4332' }}
-                      aria-hidden="true"
-                    >
-                      {getInitials(ex.name)}
-                    </div>
-
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-serif font-bold text-lg text-[#1B4332] truncate">
-                          {ex.name}
-                        </span>
-                        {ex.isCurrentUser && (
-                          <span className="text-[11px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-[#C85A32] text-white">
-                            You
-                          </span>
+                    {/* Actions (First-class keyboard-accessible controls — no nested interactive roles) */}
+                    {(!ex.isCurrentUser || !isSoloBoard) && (
+                      <div className="flex items-center gap-2 shrink-0">
+                        {!ex.isCurrentUser ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openComparison(ex);
+                              }}
+                              aria-label={`Compare your passport with ${ex.name}`}
+                              className="min-h-[44px] flex-1 sm:flex-none px-3.5 py-2 rounded-xl bg-[#1B4332] hover:bg-[#2D6A4F] text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+                            >
+                              <ArrowLeftRight className="w-3.5 h-3.5" aria-hidden="true" /> Compare
+                              <ChevronRight className="w-3.5 h-3.5 opacity-75" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={isFollowing}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onToggleFollow(ex.id);
+                              }}
+                              className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-semibold border flex items-center justify-center gap-1.5 transition ${
+                                isFollowing
+                                  ? 'bg-[#D4A373]/30 border-[#D4A373] text-[#1B4332]'
+                                  : 'bg-[#FAF8F5] border-[#1B4332]/15 text-[#1B4332] hover:border-[#C85A32]'
+                              }`}
+                            >
+                              {isFollowing ? (
+                                <UserCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                              ) : (
+                                <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                              )}
+                              <span>{isFollowing ? 'Following' : 'Follow'}</span>
+                            </button>
+                            {ex.isImportedFriend && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onRemoveFriend(ex.id, ex.name);
+                                }}
+                                aria-label={`Remove ${ex.name} from leaderboard`}
+                                className="min-h-[44px] w-11 rounded-xl border border-[#1B4332]/15 bg-[#FAF8F5] hover:bg-red-50 hover:border-red-300 hover:text-red-700 text-[#1B4332]/70 flex items-center justify-center transition"
+                              >
+                                <Trash2 className="w-4 h-4" aria-hidden="true" />
+                              </button>
+                            )}
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => openShareModal(false)}
+                            className="min-h-[44px] w-full sm:w-auto px-4 py-2 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/20 hover:border-[#C85A32] text-[#1B4332] text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+                          >
+                            <Share2 className="w-3.5 h-3.5" aria-hidden="true" /> Share My Passport
+                          </button>
                         )}
-                        {ex.isLocalAccount && !ex.isCurrentUser && (
-                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#1B4332]/10 text-[#1B4332]">
-                            This Device
-                          </span>
-                        )}
-                        {ex.isImportedFriend && (
-                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#D4A373]/35 text-[#1B4332]">
-                            Friend
-                          </span>
-                        )}
-                        {ex.isSeed && (
-                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#FAF8F5] border border-[#1B4332]/15 text-[#1B4332]/80">
-                            Sample Explorer
-                          </span>
-                        )}
-                        <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#1B4332]/[0.07] text-[#1B4332]">
-                          {ex.tier}
-                        </span>
                       </div>
-                      <div className="text-xs text-[#1F2933]/75 truncate mt-0.5">
-                        {ex.handle} · Home: {ex.homeAirport || 'USA'}
-                        {ex.bio ? ` · ${ex.bio}` : ''}
-                      </div>
-                    </div>
+                    )}
                   </div>
 
-                  {/* Progress Bars: States, Parks & Transparent Composite */}
-                  <div className="grid grid-cols-2 sm:grid-cols-[1fr_1fr_auto] gap-2.5 lg:w-[22rem] shrink-0 items-stretch">
+                  {/* 3-Pillar Progress Strip: States, Parks, Cities & Field Score */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 items-stretch">
                     <div
                       className={`p-2.5 rounded-xl ${
-                        metric === 'states' ? 'bg-[#1B4332]/10 ring-1 ring-[#1B4332]/20' : 'bg-[#FAF8F5]'
+                        !isSoloBoard && metric === 'states'
+                          ? 'bg-[#1B4332]/10 ring-1 ring-[#1B4332]/20'
+                          : 'bg-[#FAF8F5]'
                       }`}
                     >
                       <div className="flex items-center justify-between text-xs font-bold text-[#1B4332] tabular-nums">
@@ -816,18 +983,20 @@ export default function LeaderboardView({
                       >
                         <div className="h-full rounded-full bg-[#C85A32]" style={{ width: `${statePct}%` }} />
                       </div>
-                      {!ex.isCurrentUser && (
+                      {overlap && (
                         <div className="text-[11px] text-[#1F2933]/75 mt-1 tabular-nums">
                           {currentUserProfile.visitedStates.length === 0
                             ? `${ex.statesCount} to explore`
-                            : `${sharedStatesCount} shared · ${newStatesCount} new`}
+                            : `${overlap.sharedStates} shared · ${overlap.newStates} new`}
                         </div>
                       )}
                     </div>
 
                     <div
                       className={`p-2.5 rounded-xl ${
-                        metric === 'parks' ? 'bg-[#1B4332]/10 ring-1 ring-[#1B4332]/20' : 'bg-[#FAF8F5]'
+                        !isSoloBoard && metric === 'parks'
+                          ? 'bg-[#1B4332]/10 ring-1 ring-[#1B4332]/20'
+                          : 'bg-[#FAF8F5]'
                       }`}
                     >
                       <div className="flex items-center justify-between text-xs font-bold text-[#1B4332] tabular-nums">
@@ -846,91 +1015,99 @@ export default function LeaderboardView({
                       >
                         <div className="h-full rounded-full bg-[#1B4332]" style={{ width: `${parkPct}%` }} />
                       </div>
-                      {!ex.isCurrentUser && (
+                      {overlap && (
                         <div className="text-[11px] text-[#1F2933]/75 mt-1 tabular-nums">
                           {currentUserProfile.visitedParks.length === 0
                             ? `${ex.parksCount} to explore`
-                            : `${sharedParksCount} shared · ${newParksCount} new`}
+                            : `${overlap.sharedParks} shared · ${overlap.newParks} new`}
                         </div>
                       )}
                     </div>
 
                     <div
-                      className={`col-span-2 sm:col-span-1 px-3 py-2 rounded-xl flex sm:flex-col items-center justify-between sm:justify-center text-center tabular-nums ${
-                        metric === 'combined'
+                      className={`p-2.5 rounded-xl ${
+                        !isSoloBoard && metric === 'cities'
+                          ? 'bg-[#1B4332]/10 ring-1 ring-[#1B4332]/20'
+                          : 'bg-[#FAF8F5]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-xs font-bold text-[#1B4332] tabular-nums">
+                        <span>Cities</span>
+                        <span>
+                          {ex.citiesCount}/{TOTAL_CITIES}
+                        </span>
+                      </div>
+                      <div
+                        className="h-1.5 rounded-full bg-[#1B4332]/15 mt-1.5 overflow-hidden"
+                        role="progressbar"
+                        aria-label={`${ex.name} top 50 metro cities visited`}
+                        aria-valuenow={ex.citiesCount}
+                        aria-valuemin={0}
+                        aria-valuemax={TOTAL_CITIES}
+                      >
+                        <div className="h-full rounded-full bg-[#D4A373]" style={{ width: `${cityPct}%` }} />
+                      </div>
+                      {overlap && (
+                        <div className="text-[11px] text-[#1F2933]/75 mt-1 tabular-nums">
+                          {currentUserProfile.visitedCities.length === 0
+                            ? `${ex.citiesCount} to explore`
+                            : `${overlap.sharedCities} shared · ${overlap.newCities} new`}
+                        </div>
+                      )}
+                    </div>
+
+                    <div
+                      className={`px-3 py-2 rounded-xl flex flex-col items-center justify-center text-center tabular-nums ${
+                        !isSoloBoard && metric === 'combined'
                           ? 'bg-[#1B4332] text-[#FAF8F5]'
                           : 'bg-[#FAF8F5] text-[#1B4332]'
                       }`}
-                      title="All-Around Field Progress: 50% States + 50% National Parks"
                     >
                       <span className="text-[10px] uppercase tracking-wider opacity-80">Field Score</span>
-                      <span className="font-serif font-bold text-base">{ex.combinedScore}%</span>
+                      <span className="font-serif font-bold text-lg">{ex.combinedScore}%</span>
+                      <span className="text-[10px] opacity-70">3-pillar avg</span>
                     </div>
-                  </div>
-
-                  {/* Actions */}
-                  <div className="flex items-center gap-2 shrink-0">
-                    {!ex.isCurrentUser ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            openComparison(ex, e);
-                          }}
-                          className="min-h-[44px] flex-1 lg:flex-none px-3.5 py-2 rounded-xl bg-[#1B4332] hover:bg-[#2D6A4F] text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition"
-                        >
-                          <ArrowLeftRight className="w-3.5 h-3.5" aria-hidden="true" /> Compare
-                          <ChevronRight className="w-3.5 h-3.5 opacity-75" aria-hidden="true" />
-                        </button>
-                        <button
-                          type="button"
-                          aria-pressed={isFollowing}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onToggleFollow(ex.id);
-                          }}
-                          className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-semibold border flex items-center justify-center gap-1.5 transition ${
-                            isFollowing
-                              ? 'bg-[#D4A373]/30 border-[#D4A373] text-[#1B4332]'
-                              : 'bg-[#FAF8F5] border-[#1B4332]/15 text-[#1B4332] hover:border-[#C85A32]'
-                          }`}
-                        >
-                          {isFollowing ? (
-                            <UserCheck className="w-3.5 h-3.5" aria-hidden="true" />
-                          ) : (
-                            <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
-                          )}
-                          <span>{isFollowing ? 'Following' : 'Follow'}</span>
-                        </button>
-                        {ex.isImportedFriend && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onRemoveFriend(ex.id, ex.name);
-                            }}
-                            aria-label={`Remove ${ex.name} from leaderboard`}
-                            className="min-h-[44px] w-11 rounded-xl border border-[#1B4332]/15 bg-[#FAF8F5] hover:bg-red-50 hover:border-red-300 hover:text-red-700 text-[#1B4332]/70 flex items-center justify-center transition"
-                          >
-                            <Trash2 className="w-4 h-4" aria-hidden="true" />
-                          </button>
-                        )}
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={openShareModal}
-                        className="min-h-[44px] w-full lg:w-auto px-4 py-2 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/20 hover:border-[#C85A32] text-[#1B4332] text-xs font-semibold flex items-center justify-center gap-1.5 transition"
-                      >
-                        <Share2 className="w-3.5 h-3.5" aria-hidden="true" /> Share My Passport
-                      </button>
-                    )}
                   </div>
                 </div>
               </div>
             );
           })
+        )}
+
+        {/* Warm 2-Action Solo Onboarding Card */}
+        {isSoloBoard && (
+          <div className="bg-white rounded-3xl p-7 sm:p-9 border border-dashed border-[#1B4332]/25 text-center space-y-4">
+            <div className="w-12 h-12 rounded-2xl bg-[#1B4332]/10 text-[#1B4332] flex items-center justify-center mx-auto">
+              <Users className="w-6 h-6" aria-hidden="true" />
+            </div>
+            <div className="space-y-1.5 max-w-lg mx-auto">
+              <h3 className="font-serif text-2xl font-bold text-[#1B4332]">Start Your Travel Circle</h3>
+              <p className="text-sm text-[#1F2933]/75">
+                Copy your Roam50 Passport Code to text friends & family anywhere in the U.S., or paste a code they sent you to compare States, National Parks, and Top 50 Cities.
+              </p>
+            </div>
+            <div className="flex flex-wrap justify-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={handleCopyPassport}
+                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1B4332] hover:bg-[#2D6A4F] text-white text-xs font-semibold flex items-center gap-2 transition"
+              >
+                {copiedCode ? (
+                  <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                ) : (
+                  <Copy className="w-4 h-4" aria-hidden="true" />
+                )}
+                {copiedCode ? 'Copied My Code!' : 'Copy My Passport Code'}
+              </button>
+              <button
+                type="button"
+                onClick={() => openShareModal(true)}
+                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#C85A32] hover:bg-[#b54e29] text-white text-xs font-semibold flex items-center gap-2 transition"
+              >
+                <ClipboardPaste className="w-4 h-4" aria-hidden="true" /> Paste a Friend’s Code
+              </button>
+            </div>
+          </div>
         )}
       </section>
 
@@ -938,9 +1115,10 @@ export default function LeaderboardView({
       {compareTarget && comparison && (
         <div
           className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
-          onClick={() => setCompareTargetId(null)}
+          onClick={closeCompare}
         >
           <div
+            ref={compareDialogRef}
             role="dialog"
             aria-modal="true"
             aria-labelledby="compare-dialog-title"
@@ -959,8 +1137,8 @@ export default function LeaderboardView({
                     You vs. {compareTarget.name}
                   </h3>
                   <p className="text-xs text-[#FAF8F5]/80 mt-1">
-                    {compareTarget.handle} · Home: {compareTarget.homeAirport || 'USA'}
-                    {compareTarget.isSeed ? ' · Sample Explorer' : ''}
+                    {compareTarget.handle}
+                    {compareTarget.homeAirport ? ` · Home: ${compareTarget.homeAirport}` : ''}
                   </p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
@@ -979,7 +1157,7 @@ export default function LeaderboardView({
                   <button
                     ref={compareCloseRef}
                     type="button"
-                    onClick={() => setCompareTargetId(null)}
+                    onClick={closeCompare}
                     className="w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center"
                     aria-label="Close passport comparison"
                   >
@@ -989,97 +1167,110 @@ export default function LeaderboardView({
               </div>
             </div>
 
-            {/* Score Summary Strip */}
-            <div className="grid grid-cols-2 gap-3 p-4 bg-[#FAF8F5] border-b border-[#1B4332]/10">
-              <div className="bg-white rounded-2xl p-3 sm:p-3.5 border border-[#1B4332]/10">
-                <div className="text-[11px] font-semibold uppercase text-[#1B4332]/75">50 States</div>
-                <div className="flex items-baseline justify-between mt-1 gap-1 tabular-nums">
-                  <span className="font-serif text-xl sm:text-2xl font-bold text-[#C85A32]">
-                    {currentUserProfile.visitedStates.length}
-                    <span className="text-[11px] font-sans font-normal text-[#1F2933]/70"> you</span>
-                  </span>
-                  <span className="text-xs text-[#1F2933]/45">·</span>
-                  <span className="font-serif text-xl sm:text-2xl font-bold text-[#1B4332]">
-                    {compareTarget.visitedStates.length}
-                    <span className="text-[11px] font-sans font-normal text-[#1F2933]/70"> them</span>
-                  </span>
+            {/* 3-Pillar Score Summary Strip */}
+            <div className="grid grid-cols-3 gap-2.5 p-4 bg-[#FAF8F5] border-b border-[#1B4332]/10">
+              {[
+                {
+                  label: '50 States',
+                  you: currentUserProfile.visitedStates.length,
+                  them: compareTarget.visitedStates.length,
+                },
+                {
+                  label: '63 Parks',
+                  you: currentUserProfile.visitedParks.length,
+                  them: compareTarget.visitedParks.length,
+                },
+                {
+                  label: '50 Cities',
+                  you: currentUserProfile.visitedCities.length,
+                  them: compareTarget.visitedCities.length,
+                },
+              ].map((col) => (
+                <div key={col.label} className="bg-white rounded-2xl p-3 border border-[#1B4332]/10 tabular-nums">
+                  <div className="text-[10px] sm:text-[11px] font-semibold uppercase text-[#1B4332]/75">
+                    {col.label}
+                  </div>
+                  <div className="mt-1.5 space-y-0.5 sm:space-y-0 sm:flex sm:items-baseline sm:justify-between gap-1">
+                    <div className="flex items-baseline justify-between sm:block">
+                      <span className="text-[10px] font-medium text-[#1F2933]/70 sm:hidden">You</span>
+                      <span className="font-serif text-lg sm:text-2xl font-bold text-[#C85A32]">
+                        {col.you}
+                        <span className="hidden sm:inline text-[10px] font-sans font-normal text-[#1F2933]/70"> you</span>
+                      </span>
+                    </div>
+                    <div className="flex items-baseline justify-between sm:block">
+                      <span className="text-[10px] font-medium text-[#1F2933]/70 sm:hidden">Them</span>
+                      <span className="font-serif text-lg sm:text-2xl font-bold text-[#1B4332]">
+                        {col.them}
+                        <span className="hidden sm:inline text-[10px] font-sans font-normal text-[#1F2933]/70"> them</span>
+                      </span>
+                    </div>
+                  </div>
                 </div>
-              </div>
-              <div className="bg-white rounded-2xl p-3 sm:p-3.5 border border-[#1B4332]/10">
-                <div className="text-[11px] font-semibold uppercase text-[#1B4332]/75">63 Parks</div>
-                <div className="flex items-baseline justify-between mt-1 gap-1 tabular-nums">
-                  <span className="font-serif text-xl sm:text-2xl font-bold text-[#C85A32]">
-                    {currentUserProfile.visitedParks.length}
-                    <span className="text-[11px] font-sans font-normal text-[#1F2933]/70"> you</span>
-                  </span>
-                  <span className="text-xs text-[#1F2933]/45">·</span>
-                  <span className="font-serif text-xl sm:text-2xl font-bold text-[#1B4332]">
-                    {compareTarget.visitedParks.length}
-                    <span className="text-[11px] font-sans font-normal text-[#1F2933]/70"> them</span>
-                  </span>
-                </div>
-              </div>
+              ))}
             </div>
 
             {/* Sub-tabs + Common Ground Summary */}
             <div className="px-5 pt-4 pb-2 space-y-3 border-b border-[#1B4332]/10">
-              <div className="flex gap-2" role="tablist" aria-label="Comparison category">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={compareTab === 'states'}
-                  onClick={() => setCompareTab('states')}
-                  className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 ${
-                    compareTab === 'states'
-                      ? 'bg-[#1B4332] text-white'
-                      : 'bg-[#FAF8F5] text-[#1B4332]'
-                  }`}
-                >
-                  <Map className="w-3.5 h-3.5" aria-hidden="true" /> States Breakdown
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={compareTab === 'parks'}
-                  onClick={() => setCompareTab('parks')}
-                  className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 ${
-                    compareTab === 'parks'
-                      ? 'bg-[#1B4332] text-white'
-                      : 'bg-[#FAF8F5] text-[#1B4332]'
-                  }`}
-                >
-                  <Trees className="w-3.5 h-3.5" aria-hidden="true" /> Parks Breakdown
-                </button>
+              <div className="flex flex-wrap gap-2" role="group" aria-label="Comparison category">
+                {COMPARE_CATEGORY_TABS.map((t) => {
+                  const Icon = t.icon;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      aria-pressed={compareTab === t.id}
+                      onClick={() => setCompareTab(t.id)}
+                      className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 ${
+                        compareTab === t.id ? 'bg-[#1B4332] text-white' : 'bg-[#FAF8F5] text-[#1B4332]'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" aria-hidden="true" /> {t.label}
+                    </button>
+                  );
+                })}
               </div>
 
               <div className="grid grid-cols-3 gap-2 text-center tabular-nums">
                 <div className="rounded-xl bg-[#1B4332]/10 px-2 py-2">
                   <div className="font-serif font-bold text-base text-[#1B4332]">
-                    {compareTab === 'states' ? comparison.sharedStates.length : comparison.sharedParks.length}
+                    {compareTab === 'states'
+                      ? comparison.sharedStates.length
+                      : compareTab === 'parks'
+                      ? comparison.sharedParks.length
+                      : comparison.sharedCities.length}
                   </div>
                   <div className="text-[11px] font-semibold text-[#1B4332]/80">In Common</div>
                 </div>
                 <div className="rounded-xl bg-[#C85A32]/10 px-2 py-2">
                   <div className="font-serif font-bold text-base text-[#C85A32]">
-                    {compareTab === 'states' ? comparison.onlyThemStates.length : comparison.onlyThemParks.length}
+                    {compareTab === 'states'
+                      ? comparison.onlyThemStates.length
+                      : compareTab === 'parks'
+                      ? comparison.onlyThemParks.length
+                      : comparison.onlyThemCities.length}
                   </div>
                   <div className="text-[11px] font-semibold text-[#C85A32]">New to You</div>
                 </div>
                 <div className="rounded-xl bg-[#D4A373]/25 px-2 py-2">
                   <div className="font-serif font-bold text-base text-[#1B4332]">
-                    {compareTab === 'states' ? comparison.onlyMeStates.length : comparison.onlyMeParks.length}
+                    {compareTab === 'states'
+                      ? comparison.onlyMeStates.length
+                      : compareTab === 'parks'
+                      ? comparison.onlyMeParks.length
+                      : comparison.onlyMeCities.length}
                   </div>
                   <div className="text-[11px] font-semibold text-[#1B4332]/80">Unique to You</div>
                 </div>
               </div>
             </div>
 
-            {/* Comparison Lists with Progressive Disclosure */}
-            <div className="p-5 overflow-y-auto space-y-6 flex-1 pb-safe">
+            {/* Comparison Lists with Differentiated Action Cues */}
+            <div className="p-5 overflow-y-auto space-y-6 flex-1 pb-modal-safe">
               {compareTab === 'states' ? (
                 <>
                   <ChipSection
-                    title={`Visited by Both`}
+                    title="Visited by Both"
                     titleClass="text-[#1B4332]"
                     items={comparison.sharedStates}
                     emptyText="No overlapping states logged yet — mark states you've visited to see common ground."
@@ -1096,7 +1287,7 @@ export default function LeaderboardView({
                   />
 
                   <ChipSection
-                    title={`Inspiration from ${compareTarget.name} (Tap to Queue Next Up)`}
+                    title={`Bookmark as Next Up from ${compareTarget.name}`}
                     titleClass="text-[#C85A32]"
                     items={comparison.onlyThemStates}
                     emptyText="You've visited every state they have!"
@@ -1119,23 +1310,16 @@ export default function LeaderboardView({
                           {isNext ? (
                             <Check className="w-3.5 h-3.5" aria-hidden="true" />
                           ) : (
-                            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                            <Bookmark className="w-3.5 h-3.5 text-[#C85A32]" aria-hidden="true" />
                           )}
                           <span>{isNext ? `Next Up · ${st.name}` : st.name}</span>
-                          {st.nonstop && !isNext && (
-                            <span
-                              className="w-1.5 h-1.5 rounded-full bg-[#D4A373]"
-                              title="Nonstop from TPA/PIE"
-                              aria-hidden="true"
-                            />
-                          )}
                         </button>
                       );
                     }}
                   />
 
                   <ChipSection
-                    title={`Only You’ve Visited`}
+                    title="Only You’ve Visited"
                     titleClass="text-[#1F2933]/75"
                     items={comparison.onlyMeStates}
                     emptyText={`Log states you've visited to discover places you've been that ${compareTarget.name} hasn't yet.`}
@@ -1151,7 +1335,7 @@ export default function LeaderboardView({
                     )}
                   />
                 </>
-              ) : (
+              ) : compareTab === 'parks' ? (
                 <>
                   <ChipSection
                     title="Stamped by Both"
@@ -1171,8 +1355,8 @@ export default function LeaderboardView({
                   />
 
                   <ChipSection
-                    title={`Stamped by ${compareTarget.name} (Tap if You’ve Been)`}
-                    titleClass="text-[#C85A32]"
+                    title={`Stamped by ${compareTarget.name} — Tap to Stamp as Visited`}
+                    titleClass="text-[#1B4332]"
                     items={comparison.onlyThemParks}
                     emptyText="You've stamped every National Park they have!"
                     expanded={Boolean(expandedSections.onlyThemParks)}
@@ -1182,9 +1366,9 @@ export default function LeaderboardView({
                         key={p.id}
                         type="button"
                         onClick={() => onTogglePark(p.id, p.name)}
-                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#FAF8F5] border border-[#C85A32]/35 hover:bg-[#1B4332] hover:text-white hover:border-[#1B4332] text-[#1B4332] text-xs font-semibold flex items-center gap-1.5 transition"
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/25 hover:bg-[#1B4332] hover:text-white hover:border-[#1B4332] text-[#1B4332] text-xs font-semibold flex items-center gap-1.5 transition"
                       >
-                        <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                        <CheckCircle2 className="w-3.5 h-3.5 opacity-75" aria-hidden="true" />
                         <span>
                           {p.name} ({p.state})
                         </span>
@@ -1209,6 +1393,64 @@ export default function LeaderboardView({
                     )}
                   />
                 </>
+              ) : (
+                <>
+                  <ChipSection
+                    title="Visited by Both"
+                    titleClass="text-[#1B4332]"
+                    items={comparison.sharedCities}
+                    emptyText="No overlapping metro cities logged yet."
+                    expanded={Boolean(expandedSections.sharedCities)}
+                    onToggleExpand={() => toggleSection('sharedCities')}
+                    renderChip={(c) => (
+                      <span
+                        key={c.id}
+                        className="px-3 py-1.5 rounded-xl bg-[#1B4332]/10 text-[#1B4332] text-xs font-semibold"
+                      >
+                        #{c.rank} {c.name}
+                      </span>
+                    )}
+                  />
+
+                  <ChipSection
+                    title={`Visited by ${compareTarget.name} — Tap to Mark Visited`}
+                    titleClass="text-[#1B4332]"
+                    items={comparison.onlyThemCities}
+                    emptyText="You've visited every Top 50 metro city they have!"
+                    expanded={Boolean(expandedSections.onlyThemCities)}
+                    onToggleExpand={() => toggleSection('onlyThemCities')}
+                    renderChip={(c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => onToggleCity(c.id, c.name)}
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/25 hover:bg-[#1B4332] hover:text-white hover:border-[#1B4332] text-[#1B4332] text-xs font-semibold flex items-center gap-1.5 transition"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5 opacity-75" aria-hidden="true" />
+                        <span>
+                          {c.name} ({c.state})
+                        </span>
+                      </button>
+                    )}
+                  />
+
+                  <ChipSection
+                    title="Only You’ve Visited"
+                    titleClass="text-[#1F2933]/75"
+                    items={comparison.onlyMeCities}
+                    emptyText={`Log metro cities under More → Top 50 Cities to compare with ${compareTarget.name}.`}
+                    expanded={Boolean(expandedSections.onlyMeCities)}
+                    onToggleExpand={() => toggleSection('onlyMeCities')}
+                    renderChip={(c) => (
+                      <span
+                        key={c.id}
+                        className="px-3 py-1.5 rounded-xl bg-[#D4A373]/25 text-[#1B4332] text-xs font-semibold"
+                      >
+                        #{c.rank} {c.name}
+                      </span>
+                    )}
+                  />
+                </>
               )}
             </div>
           </div>
@@ -1219,13 +1461,14 @@ export default function LeaderboardView({
       {showShareModal && (
         <div
           className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
-          onClick={() => setShowShareModal(false)}
+          onClick={closeShare}
         >
           <div
+            ref={shareDialogRef}
             role="dialog"
             aria-modal="true"
             aria-labelledby="share-dialog-title"
-            className="w-full sm:max-w-lg max-h-[88vh] overflow-y-auto bg-white rounded-t-3xl sm:rounded-3xl p-6 pb-safe space-y-5 shadow-2xl"
+            className="w-full sm:max-w-lg max-h-[88vh] overflow-y-auto bg-white rounded-t-3xl sm:rounded-3xl p-6 pb-modal-safe space-y-5 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="w-10 h-1 rounded-full bg-[#1B4332]/20 mx-auto -mt-2 sm:hidden" aria-hidden="true" />
@@ -1241,7 +1484,7 @@ export default function LeaderboardView({
               <button
                 ref={shareCloseRef}
                 type="button"
-                onClick={() => setShowShareModal(false)}
+                onClick={closeShare}
                 className="w-10 h-10 rounded-full bg-[#FAF8F5] text-[#1B4332] flex items-center justify-center shrink-0"
                 aria-label="Close passport exchange modal"
               >
@@ -1251,19 +1494,21 @@ export default function LeaderboardView({
 
             {/* Human-Readable Passport Preview Card */}
             <div className="rounded-2xl bg-[#1B4332] text-[#FAF8F5] p-4 topo-bg space-y-2">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div>
                   <div className="font-serif font-bold text-lg">{currentUserProfile.name}</div>
                   <div className="text-xs text-[#FAF8F5]/80">
-                    {currentUserProfile.handle} · Home: {currentUserProfile.homeAirport}
+                    {currentUserProfile.handle}
+                    {currentUserProfile.homeAirport ? ` · Home: ${currentUserProfile.homeAirport}` : ''}
                   </div>
                 </div>
                 <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-[#D4A373] text-[#1B4332] tabular-nums">
-                  {currentUserProfile.visitedStates.length}/50 · {currentUserProfile.visitedParks.length}/63
+                  {currentUserProfile.visitedStates.length}/50 · {currentUserProfile.visitedParks.length}/63 ·{' '}
+                  {currentUserProfile.visitedCities.length}/50
                 </span>
               </div>
               <p className="text-[11px] text-[#FAF8F5]/75">
-                What’s inside your code: display name, handle, home airport, and visited state/park codes. No email or private trip notes.
+                Includes display name, handle, optional home airport, and visited state, park & city codes. No email or private notes.
               </p>
             </div>
 
@@ -1316,21 +1561,22 @@ export default function LeaderboardView({
                 Add or Update a Friend’s Passport Code
               </label>
               <textarea
+                ref={importTextareaRef}
                 id="friend-passport-code"
                 rows={3}
                 value={importCode}
                 onChange={(e) => setImportCode(e.target.value)}
-                placeholder="Paste ROAM50-... code here"
+                placeholder="Paste a ROAM50-... code or an entire shared text message here"
                 className="w-full p-3 rounded-xl bg-[#FAF8F5] border border-[#1B4332]/15 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-[#1B4332]"
               />
 
-              {/* Live Decode Preview */}
               {importPreview.status === 'valid' || importPreview.status === 'update' ? (
                 <div className="rounded-xl bg-[#1B4332]/10 border border-[#1B4332]/20 px-3.5 py-2.5 text-xs text-[#1B4332] flex items-center justify-between gap-2">
                   <span>
                     <strong>{importPreview.profile.name}</strong> ({importPreview.profile.handle}) ·{' '}
                     {importPreview.profile.visitedStates.length} states ·{' '}
-                    {importPreview.profile.visitedParks.length} parks
+                    {importPreview.profile.visitedParks.length} parks ·{' '}
+                    {importPreview.profile.visitedCities.length} cities
                   </span>
                   <span className="font-bold uppercase text-[10px] px-2 py-0.5 rounded-full bg-[#1B4332] text-white shrink-0">
                     {importPreview.status === 'update' ? 'Update' : 'Ready'}
@@ -1340,9 +1586,13 @@ export default function LeaderboardView({
                 <p className="text-xs text-[#C85A32] font-medium">
                   That’s your own Passport Code — send it to a friend so they can add you.
                 </p>
+              ) : importPreview.status === 'local_exists' ? (
+                <p className="text-xs text-[#C85A32] font-medium">
+                  {importPreview.profile.name} ({importPreview.profile.handle}) is already on your board via their account on this device.
+                </p>
               ) : importPreview.status === 'invalid' ? (
                 <p className="text-xs text-red-700 font-medium">
-                  Code not recognized yet — make sure the full ROAM50-... string is pasted.
+                  Code not recognized yet — make sure the full ROAM50-... code is included.
                 </p>
               ) : null}
 
@@ -1361,4 +1611,6 @@ export default function LeaderboardView({
       )}
     </div>
   );
-}
+});
+
+export default LeaderboardView;

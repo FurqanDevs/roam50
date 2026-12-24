@@ -1,7 +1,7 @@
 {
-  "name": "Roam50 — 50 States & National Parks",
+  "name": "Roam50 — 50 States, 63 Parks & Top 50 Cities",
   "short_name": "Roam50",
-  "description": "Track all 50 U.S. states, 63 National Parks, and plan points-optimized trips.",
+  "description": "Track all 50 U.S. states, 63 National Parks, and Top 50 U.S. metro cities, and compare passports with friends.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#FAF8F5",
